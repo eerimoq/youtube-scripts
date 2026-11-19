@@ -103,12 +103,18 @@ def run(cmd, **kwargs):
 
 
 def probe_size(path):
-    out = subprocess.run(
+    """Displayed size, i.e. with rotation metadata applied like ffmpeg does."""
+    stream = json.loads(subprocess.run(
         ["ffprobe", "-v", "error", "-select_streams", "v:0",
-         "-show_entries", "stream=width,height", "-of", "csv=p=0", str(path)],
-        check=True, capture_output=True, text=True).stdout
-    width, height = out.strip().split(",")[:2]
-    return int(width), int(height)
+         "-show_entries", "stream=width,height:stream_side_data=rotation",
+         "-of", "json", str(path)],
+        check=True, capture_output=True, text=True).stdout)["streams"][0]
+    width, height = stream["width"], stream["height"]
+    rotation = next((int(sd["rotation"]) for sd in stream.get("side_data_list", [])
+                     if "rotation" in sd), 0)
+    if rotation % 180:
+        width, height = height, width
+    return width, height
 
 
 def detect_right_bar(path, width):
