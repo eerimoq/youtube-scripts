@@ -160,6 +160,31 @@ def transcribe(src, start, end, model, words_path, work):
     words_path.write_text(json.dumps(words, indent=2) + "\n")
 
 
+def probe_duration(path):
+    out = subprocess.run(
+        ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0",
+         str(path)], check=True, capture_output=True, text=True).stdout
+    return float(out)
+
+
+def fit_words(words, duration, last_min=0.5, word_min=0.3):
+    """Pull words whisper timed past the end of the clip back inside it.
+
+    Whisper's timestamps tend to run late at the end of a recording, which
+    would leave the last words unseen. Each word keeps at least word_min seconds
+    before the next one, and the last word is shown for at least last_min.
+    """
+    words = list(words)
+    limit = duration - last_min
+    for i in range(len(words) - 1, -1, -1):
+        w = words[i]
+        if w["start"] <= limit:
+            break
+        words[i] = {**w, "start": limit, "end": min(w["end"], duration)}
+        limit -= word_min
+    return words
+
+
 def auto_phrases(words):
     """Group words into short captions: break after punctuation, pauses or 4 words."""
     lines, cur = [], []
@@ -333,6 +358,8 @@ def main():
             if captions_path.exists():
                 captions_path.unlink()
         words = json.loads(words_path.read_text())
+        duration = (args.end or probe_duration(args.input)) - args.start
+        words = fit_words(words, duration)
         if not captions_path.exists():
             captions_path.write_text("\n".join(auto_phrases(words)) + "\n")
             print(f"Wrote {captions_path}, edit it to fix captions.", file=sys.stderr)
