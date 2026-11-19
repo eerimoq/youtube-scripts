@@ -72,7 +72,7 @@ class Layout:
 
 
 LAYOUTS = {
-    "9:16": Layout(height=1920, suffix="", logo_h=250, logo_x=None, logo_y=60,
+    "9:16": Layout(height=1920, suffix="-9x16", logo_h=250, logo_x=None, logo_y=60,
                    text_x=None, brand_size=100, brand_y=330, title_size=56, title_y=455,
                    vid_y=600, caption_gap=70, caption_size=92, tagline_size=40,
                    tagline_y=1590, bg_logo_scale=1.0),
@@ -324,8 +324,8 @@ def main():
                         help="Aspect ratios to make (default: 9:16).")
     parser.add_argument("-o", "--output", type=Path,
                         help="Output video, only with a single --aspect (default: "
-                        "shorts/<input name>/<input name>.mp4, with -3x4 or -1x1 "
-                        "appended for 3:4 and 1:1). Captions are shared by all aspect ratios.")
+                        "shorts/<input name>/<input name>-<aspect>.mp4, e.g. -9x16). "
+                        "Captions are shared by all aspect ratios.")
     parser.add_argument("--start", type=float, default=0.0,
                         help="Start time in seconds, to cut an unwanted intro.")
     parser.add_argument("--end", type=float, help="End time in seconds.")
