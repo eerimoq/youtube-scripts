@@ -10,8 +10,9 @@ The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
 1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
 recording. Several aspect ratios can be given at once.
 
-Captions come from whisper.cpp. The first run writes two files next to the
-output video:
+Each Short gets its own directory, shorts/<name>/, holding all its videos and
+caption files. Captions come from whisper.cpp. The first run writes two files
+next to the output video:
 
   <name>.words.json    Word timestamps from whisper (cache, don't edit).
   <name>.captions.txt  Caption text, one caption per line. Edit it to fix
@@ -323,8 +324,8 @@ def main():
                         help="Aspect ratios to make (default: 9:16).")
     parser.add_argument("-o", "--output", type=Path,
                         help="Output video, only with a single --aspect (default: "
-                        "shorts/<input name>.mp4, with -3x4 or -1x1 appended for 3:4 "
-                        "and 1:1). Captions are shared by all aspect ratios.")
+                        "shorts/<input name>/<input name>.mp4, with -3x4 or -1x1 "
+                        "appended for 3:4 and 1:1). Captions are shared by all aspect ratios.")
     parser.add_argument("--start", type=float, default=0.0,
                         help="Start time in seconds, to cut an unwanted intro.")
     parser.add_argument("--end", type=float, help="End time in seconds.")
@@ -340,7 +341,8 @@ def main():
     if args.output and len(args.aspect) > 1:
         parser.error("--output can only be used with a single --aspect")
 
-    base = args.output or REPO / "shorts" / f"{args.input.stem}.mp4"
+    name = args.input.stem
+    base = args.output or REPO / "shorts" / name / f"{name}.mp4"
     base.parent.mkdir(parents=True, exist_ok=True)
     words_path = base.with_suffix(".words.json")
     captions_path = base.with_suffix(".captions.txt")
