@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Make a 1080x1920 YouTube Short from a landscape Moblin screen recording.
+"""Make a YouTube Short from a landscape Moblin screen recording.
 
 The recording is cropped on both sides (by default by the width of the black
-unsafe-area bar on the right), scaled to fill the portrait width and placed on
-a Moblin themed background with a title at the top and word-highlighted
-captions below the video.
+unsafe-area bar on the right), scaled to fill the 1080 pixels wide Short and
+placed on a Moblin themed background with a title at the top and
+word-highlighted captions below the video.
+
+The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
+1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
+recording. Several aspect ratios can be given at once.
 
 Captions come from whisper.cpp. The first run writes two files next to the
 output video:
@@ -20,10 +24,11 @@ whisper model is downloaded on first use.
 Example:
 
   scripts/make_short.py recordings/zoom-and-scene-controls-layouts.mp4 \\
-      --title "Zoom and scene controls" --start 0.4 --side-crop 175
+      --title "Zoom and scene controls" --start 0.4 --side-crop 175 --aspect 3:4
 """
 import argparse
 import json
+from dataclasses import dataclass
 import subprocess
 import sys
 import tempfile
@@ -35,14 +40,53 @@ DEFAULT_LOGOS = REPO.parent / "moblin/docs/logos"
 DEFAULT_MODEL = Path.home() / ".cache/whisper.cpp/ggml-small.en.bin"
 MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin"
 
-W, H = 1080, 1920
-VID_Y = 600
+W = 1080
 FONT = "Avenir Next"
 GREEN = "0x1db954"
 GREEN_ASS = "&H0054B91D&"  # GREEN in ASS BGR order
 TAGLINE = "Free IRL streaming app for iPhone"
 
-# (logo, width, x, y, angle in degrees, opacity)
+
+
+@dataclass
+class Layout:
+    """Positions and sizes for one aspect ratio. Header text is centered when
+    text_x is None, otherwise left aligned at text_x next to the logo."""
+    height: int
+    suffix: str  # Appended to the default output name.
+    logo_h: int
+    logo_x: int | None
+    logo_y: int
+    text_x: int | None
+    brand_size: int
+    brand_y: int
+    title_size: int
+    title_y: int
+    vid_y: int
+    caption_gap: int
+    caption_size: int
+    tagline_size: int
+    tagline_y: int
+    bg_logo_scale: float
+
+
+LAYOUTS = {
+    "9:16": Layout(height=1920, suffix="", logo_h=250, logo_x=None, logo_y=60,
+                   text_x=None, brand_size=100, brand_y=330, title_size=56, title_y=455,
+                   vid_y=600, caption_gap=70, caption_size=92, tagline_size=40,
+                   tagline_y=1590, bg_logo_scale=1.0),
+    "3:4": Layout(height=1440, suffix="-3x4", logo_h=170, logo_x=None, logo_y=30,
+                  text_x=None, brand_size=78, brand_y=205, title_size=50, title_y=305,
+                  vid_y=420, caption_gap=90, caption_size=84, tagline_size=36,
+                  tagline_y=1340, bg_logo_scale=0.85),
+    "1:1": Layout(height=1080, suffix="-1x1", logo_h=150, logo_x=60, logo_y=25,
+                  text_x=235, brand_size=80, brand_y=30, title_size=48, title_y=125,
+                  vid_y=200, caption_gap=35, caption_size=72, tagline_size=32,
+                  tagline_y=1010, bg_logo_scale=0.7),
+}
+
+# (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
+# to the other aspect ratios.
 BACKGROUND_LOGOS = [
     ("king/logo-king.png", 260, -60, 40, -18, 0.13),
     ("goblina/logo-goblina.png", 230, 860, 110, 20, 0.13),
@@ -145,16 +189,16 @@ def ass_time(t):
     return f"{int(h)}:{int(m):02d}:{s:05.2f}"
 
 
-def write_ass(groups, caption_y, path):
+def write_ass(groups, layout, caption_y, path):
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
-PlayResY: {H}
+PlayResY: {layout.height}
 WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{FONT} Heavy,92,&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,8,60,60,{caption_y},1
+Style: Cap,{FONT} Heavy,{layout.caption_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,8,60,60,{caption_y},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -180,13 +224,18 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "\n".join(events) + "\n")
 
 
-def build_background(logos, title, work, path):
+def build_background(logos, title, layout, work, path):
+    H = layout.height
     inputs = ["-f", "lavfi", "-i",
               f"gradients=s={W}x{H}:c0=0x0d2614:c1=0x241036:x0=0:y0=0:x1={W}:y1={H}:d=1:r=1"]
     chains = []
     last = "0:v"
     for i, (logo, size, x, y, angle, alpha) in enumerate(BACKGROUND_LOGOS, start=1):
         inputs += ["-i", str(logos / logo)]
+        # Keep logos at the right edge at the right edge when scaling them down.
+        scaled = round(size * layout.bg_logo_scale)
+        x = x if x < W / 2 else x + size - scaled
+        size, y = scaled, round(y * H / 1920)
         rad = f"{angle}*PI/180"
         chains.append(
             f"[{i}:v]scale={size}:-1,format=rgba,"
@@ -196,30 +245,33 @@ def build_background(logos, title, work, path):
         last = f"b{i}"
     n = len(BACKGROUND_LOGOS) + 1
     inputs += ["-i", str(logos / "default/logo-default.png")]
-    chains.append(f"[{n}:v]scale=-1:250[main]")
-    chains.append(f"[{last}][main]overlay=(W-w)/2:60[hdr]")
+    logo_x = "(W-w)/2" if layout.logo_x is None else layout.logo_x
+    text_x = "(w-text_w)/2" if layout.text_x is None else layout.text_x
+    chains.append(f"[{n}:v]scale=-1:{layout.logo_h}[main]")
+    chains.append(f"[{last}][main]overlay={logo_x}:{layout.logo_y}[hdr]")
     # Text from files to avoid drawtext escaping issues.
     texts = {}
     for name, value in [("brand", "Moblin"), ("title", title), ("tagline", TAGLINE)]:
         texts[name] = work / f"{name}.txt"
         texts[name].write_text(value)
     chains.append(
-        f"[hdr]drawtext=font='{FONT}\\:style=Bold':fontcolor=white:fontsize=100:"
-        f"textfile='{texts['brand']}':x=(w-text_w)/2:y=330:"
-        f"shadowcolor=black@0.6:shadowx=3:shadowy=3,"
-        f"drawtext=font='{FONT}\\:style=Demi Bold':fontcolor={GREEN}:fontsize=56:"
-        f"textfile='{texts['title']}':x=(w-text_w)/2:y=455,"
-        f"drawtext=font='{FONT}':fontcolor=white@0.75:fontsize=40:"
-        f"textfile='{texts['tagline']}':x=(w-text_w)/2:y={H - 330}[out]")
+        f"[hdr]drawtext=font='{FONT}\\:style=Bold':fontcolor=white:"
+        f"fontsize={layout.brand_size}:textfile='{texts['brand']}':"
+        f"x={text_x}:y={layout.brand_y}:shadowcolor=black@0.6:shadowx=3:shadowy=3,"
+        f"drawtext=font='{FONT}\\:style=Demi Bold':fontcolor={GREEN}:"
+        f"fontsize={layout.title_size}:textfile='{texts['title']}':"
+        f"x={text_x}:y={layout.title_y},"
+        f"drawtext=font='{FONT}':fontcolor=white@0.75:fontsize={layout.tagline_size}:"
+        f"textfile='{texts['tagline']}':x=(w-text_w)/2:y={layout.tagline_y}[out]")
     run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains),
          "-map", "[out]", "-frames:v", "1", str(path)])
 
 
-def render(src, start, end, side_crop, src_w, src_h, bg, ass, output):
+def render(src, start, end, side_crop, src_w, src_h, layout, bg, ass, output):
     crop_w = src_w - 2 * side_crop
     vid_h = round(W * src_h / crop_w / 2) * 2
     fc = (f"[1:v]crop={crop_w}:{src_h}:{side_crop}:0,scale={W}:{vid_h}:flags=lanczos,setsar=1[v];"
-          f"[0:v][v]overlay=0:{VID_Y}:shortest=1,ass='{ass}',format=yuv420p[out]")
+          f"[0:v][v]overlay=0:{layout.vid_y}:shortest=1,ass='{ass}',format=yuv420p[out]")
     trim = ["-ss", str(start)] + (["-to", str(end)] if end else [])
     run(["ffmpeg", "-v", "error", "-y",
          "-loop", "1", "-framerate", "60", "-i", str(bg),
@@ -236,8 +288,12 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("input", type=Path, help="Landscape screen recording.")
     parser.add_argument("--title", required=True, help="Title shown below the Moblin logo.")
+    parser.add_argument("--aspect", nargs="+", choices=LAYOUTS, default=["9:16"],
+                        help="Aspect ratios to make (default: 9:16).")
     parser.add_argument("-o", "--output", type=Path,
-                        help="Output video (default: shorts/<input name>.mp4).")
+                        help="Output video, only with a single --aspect (default: "
+                        "shorts/<input name>.mp4, with -3x4 or -1x1 appended for 3:4 "
+                        "and 1:1). Captions are shared by all aspect ratios.")
     parser.add_argument("--start", type=float, default=0.0,
                         help="Start time in seconds, to cut an unwanted intro.")
     parser.add_argument("--end", type=float, help="End time in seconds.")
@@ -250,11 +306,13 @@ def main():
     parser.add_argument("--retranscribe", action="store_true",
                         help="Run whisper again, e.g. after changing --start or --end.")
     args = parser.parse_args()
+    if args.output and len(args.aspect) > 1:
+        parser.error("--output can only be used with a single --aspect")
 
-    output = args.output or REPO / "shorts" / f"{args.input.stem}.mp4"
-    output.parent.mkdir(parents=True, exist_ok=True)
-    words_path = output.with_suffix(".words.json")
-    captions_path = output.with_suffix(".captions.txt")
+    base = args.output or REPO / "shorts" / f"{args.input.stem}.mp4"
+    base.parent.mkdir(parents=True, exist_ok=True)
+    words_path = base.with_suffix(".words.json")
+    captions_path = base.with_suffix(".captions.txt")
 
     src_w, src_h = probe_size(args.input)
     side_crop = args.side_crop
@@ -275,12 +333,16 @@ def main():
         groups = load_captions(words, captions_path)
 
         vid_h = round(W * src_h / (src_w - 2 * side_crop) / 2) * 2
-        ass = work / "captions.ass"
-        write_ass(groups, VID_Y + vid_h + 70, ass)
-        bg = work / "background.png"
-        build_background(args.logos, args.title, work, bg)
-        render(args.input, args.start, args.end, side_crop, src_w, src_h, bg, ass, output)
-    print(f"Wrote {output}", file=sys.stderr)
+        for aspect in args.aspect:
+            layout = LAYOUTS[aspect]
+            output = args.output or base.with_stem(base.stem + layout.suffix)
+            ass = work / "captions.ass"
+            write_ass(groups, layout, layout.vid_y + vid_h + layout.caption_gap, ass)
+            bg = work / "background.png"
+            build_background(args.logos, args.title, layout, work, bg)
+            render(args.input, args.start, args.end, side_crop, src_w, src_h, layout,
+                   bg, ass, output)
+            print(f"Wrote {output}", file=sys.stderr)
 
 
 if __name__ == "__main__":
