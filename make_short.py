@@ -1,10 +1,16 @@
 #!/usr/bin/env python3
-"""Make a YouTube Short from a landscape Moblin screen recording.
+"""Make a YouTube Short from a Moblin screen recording.
 
-The recording is cropped on both sides (by default by the width of the black
-unsafe-area bar on the right), scaled to fill the 1080 pixels wide Short and
-placed on a Moblin themed background with a title at the top and
-word-highlighted captions below the video.
+A landscape recording is cropped on both sides (by default by the width of the
+black unsafe-area bar on the right), scaled to fill the 1080 pixels wide Short
+and placed on a Moblin themed background with a title at the top and
+word-highlighted captions below the video. A portrait recording (iPhone held
+upright) is instead shown on the screen of an iPhone, almost as tall as the
+Short, with the captions drawn on top of it (no logo, title or tagline). Only
+9:16 is supported for portrait.
+
+Parts of the recording can be blurred with --blur, e.g. to hide secrets like
+webhook URLs.
 
 The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
 1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
@@ -29,6 +35,7 @@ Example:
 """
 import argparse
 import json
+import math
 from dataclasses import dataclass
 import subprocess
 import sys
@@ -46,6 +53,14 @@ FONT = "Avenir Next"
 GREEN = "0x1db954"
 GREEN_ASS = "&H0054B91D&"  # GREEN in ASS BGR order
 TAGLINE = "Free IRL streaming app for iPhone"
+
+# Portrait iPhone 15 Pro Max frame with a transparent screen (from Moblin's
+# docs/iphone15-pro-max-screenshot.svg, rotated, Dynamic Island removed so that
+# the one in the recording shows).
+PHONE_FRAME = REPO / "assets/iphone-frame.png"
+PHONE_FRAME_SIZE = (1404, 2896)
+PHONE_SCREEN = (57, 50, 1290, 2796)  # x, y, width, height in the frame.
+PHONE_SCREEN_RADIUS = 175  # Screen corner radius in the frame, slightly too big.
 
 
 
@@ -69,6 +84,10 @@ class Layout:
     tagline_size: int
     tagline_y: int
     bg_logo_scale: float
+    phone_h: int | None = None  # Show the video on an iPhone this tall. None fills the width.
+    caption_y: int | None = None  # Top of the captions. None puts them below the video.
+    caption_bottom: int | None = None  # Bottom of the captions, used instead of caption_y.
+    header: bool = True  # False leaves out the logo, title and tagline.
 
 
 LAYOUTS = {
@@ -84,6 +103,19 @@ LAYOUTS = {
                   text_x=235, brand_size=80, brand_y=30, title_size=48, title_y=125,
                   vid_y=200, caption_gap=35, caption_size=72, tagline_size=32,
                   tagline_y=1010, bg_logo_scale=0.7),
+}
+
+# Layouts for portrait recordings, which are too tall to fill the width.
+PORTRAIT_LAYOUTS = {
+    # The recording on an iPhone with only captions on top of it. vid_y is the
+    # top of the phone. The phone is kept clear of YouTube's buttons on the
+    # right, and the room for YouTube's title and channel overlay is left at the
+    # bottom. The captions end just above Moblin's quick buttons.
+    "9:16": Layout(height=1920, suffix="-9x16", logo_h=0, logo_x=None, logo_y=0,
+                   text_x=None, brand_size=0, brand_y=0, title_size=0, title_y=0,
+                   vid_y=90, caption_gap=0, caption_size=80, tagline_size=0,
+                   tagline_y=0, bg_logo_scale=1.0, phone_h=1640, caption_bottom=1455,
+                   header=False),
 }
 
 # (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
@@ -132,6 +164,25 @@ def detect_right_bar(path, width):
     return 0
 
 
+@dataclass
+class Blur:
+    """A region to blur, in recording pixels and seconds."""
+    x: int
+    y: int
+    w: int
+    h: int
+    start: float
+    end: float
+
+
+def parse_blur(value):
+    try:
+        x, y, w, h, start, end = value.split(":")
+        return Blur(int(x), int(y), int(w), int(h), float(start), float(end))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"expected X:Y:W:H:START:END, got {value!r}")
+
+
 def ensure_model(path):
     if path.exists():
         return
@@ -148,17 +199,66 @@ def transcribe(src, start, end, model, words_path, work):
     wav = work / "audio.wav"
     trim = ["-ss", str(start)] + (["-to", str(end)] if end else [])
     run(["ffmpeg", "-v", "error", "-y", *trim, "-i", str(src), "-ar", "16000", "-ac", "1", str(wav)])
-    run(["whisper-cli", "-m", str(model), "-f", str(wav), "-ml", "1", "-sow", "-ojf",
-         "-of", str(work / "whisper"), "-np"], stdout=subprocess.DEVNULL)
+    # Whisper's own word timestamps can be seconds off. Token-level DTW
+    # timestamps (which need flash attention off) follow the speech closely.
+    dtw_preset = model.name.removeprefix("ggml-").removesuffix(".bin")
+    run(["whisper-cli", "-m", str(model), "-f", str(wav), "-dtw", dtw_preset, "-nfa",
+         "-ojf", "-of", str(work / "whisper"), "-np"], stdout=subprocess.DEVNULL)
     data = json.load(open(work / "whisper.json"))
     words = []
     for seg in data["transcription"]:
-        text = seg["text"].strip()
-        if text and not text.startswith("["):
-            words.append({"start": seg["offsets"]["from"] / 1000,
-                          "end": seg["offsets"]["to"] / 1000,
-                          "text": text})
+        for token in seg["tokens"]:
+            text = token["text"]
+            if text.startswith("[_") or token["t_dtw"] < 0:
+                continue
+            t = token["t_dtw"] / 100
+            if text.startswith(" ") or not words:
+                words.append({"start": t, "end": t, "text": text.strip()})
+            else:
+                words[-1]["text"] += text
+    words = [w for w in words if w["text"] and not w["text"].startswith("[")]
+    words = align_to_speech(words, detect_silences(wav), probe_duration(wav))
     words_path.write_text(json.dumps(words, indent=2) + "\n")
+
+
+def detect_silences(wav):
+    """(start, end) of the pauses in the speech."""
+    out = subprocess.run(
+        ["ffmpeg", "-v", "info", "-i", str(wav), "-af", "silencedetect=n=-35dB:d=0.25",
+         "-f", "null", "-"], check=True, capture_output=True, text=True).stderr
+    starts, ends = [], []
+    for line in out.splitlines():
+        if "silence_start:" in line:
+            starts.append(float(line.split("silence_start:")[1].split()[0]))
+        elif "silence_end:" in line:
+            ends.append(float(line.split("silence_end:")[1].split()[0]))
+    return list(zip(starts, ends + [math.inf] * (len(starts) - len(ends))))
+
+
+def align_to_speech(words, silences, duration, margin=0.15):
+    """Move words that DTW placed in a pause next to the speech they belong to.
+
+    DTW timestamps sometimes lag, putting a word that ends a sentence into the
+    pause after it, so such words are pulled back to just before the pause.
+    Only words timed just before the speech resumes are moved forward to it.
+    Each word ends when the next word starts, or when a pause starts.
+    """
+    words = [dict(w) for w in words]
+    for i, w in enumerate(words):
+        for a, b in silences:
+            if a + margin < w["start"] < b - margin:
+                if b - w["start"] < 0.3:
+                    w["start"] = b
+                else:
+                    prev = words[i - 1]["start"] + 0.1 if i > 0 else 0
+                    w["start"] = max(prev, a - 0.25)
+                break
+    for i, w in enumerate(words):
+        nxt = words[i + 1]["start"] if i + 1 < len(words) else duration
+        pause = next((a for a, _ in silences if w["start"] < a < nxt), nxt)
+        w["end"] = round(max(min(nxt, pause), w["start"]), 2)
+        w["start"] = round(w["start"], 2)
+    return words
 
 
 def probe_duration(path):
@@ -222,6 +322,12 @@ def ass_time(t):
 
 
 def write_ass(groups, layout, caption_y, path):
+    # Top aligned at caption_y, or bottom aligned at layout.caption_bottom so that
+    # wrapped captions grow upwards.
+    if layout.caption_bottom is None:
+        alignment, margin = 8, caption_y
+    else:
+        alignment, margin = 2, layout.height - layout.caption_bottom
     header = f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
@@ -230,7 +336,7 @@ WrapStyle: 0
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Cap,{FONT} Heavy,{layout.caption_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,8,60,60,{caption_y},1
+Style: Cap,{FONT} Heavy,{layout.caption_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,6,3,{alignment},60,60,{margin},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -238,7 +344,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     events = []
     for gi, group in enumerate(groups):
         next_start = groups[gi + 1][0][0] if gi + 1 < len(groups) else None
-        group_end = group[-1][1] + 0.4
+        # Whisper sometimes stretches the last word over a following silence.
+        group_end = min(group[-1][1], group[-1][0] + 1.5) + 0.4
         if next_start is not None and next_start - group[-1][1] < 0.8:
             group_end = next_start
         if next_start is not None:
@@ -256,7 +363,8 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
     path.write_text(header + "\n".join(events) + "\n")
 
 
-def build_background(logos, title, layout, work, path):
+def build_background(logos, layout, path):
+    """Gradient with faint Moblin logos, behind the video."""
     H = layout.height
     inputs = ["-f", "lavfi", "-i",
               f"gradients=s={W}x{H}:c0=0x0d2614:c1=0x241036:x0=0:y0=0:x1={W}:y1={H}:d=1:r=1"]
@@ -275,40 +383,133 @@ def build_background(logos, title, layout, work, path):
             f"colorchannelmixer=aa={alpha}[l{i}]")
         chains.append(f"[{last}][l{i}]overlay={x}:{y}[b{i}]")
         last = f"b{i}"
-    n = len(BACKGROUND_LOGOS) + 1
+    if layout.phone_h:
+        # Soft shadow below the phone.
+        (x, y, w, h), _ = phone_rect(layout)
+        m = 100
+        inputs += ["-i", str(PHONE_FRAME)]
+        chains.append(f"[{len(BACKGROUND_LOGOS) + 1}:v]scale={w}:{h},format=rgba,"
+                      f"colorchannelmixer=rr=0:gg=0:bb=0:aa=0.7,"
+                      f"pad={w + 2 * m}:{h + 2 * m}:{m}:{m}:color=black@0,gblur=sigma=28[sh]")
+        chains.append(f"[{last}][sh]overlay={x - m}:{y - m + 18}[bs]")
+        last = "bs"
+    run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains),
+         "-map", f"[{last}]", "-frames:v", "1", str(path)])
+
+
+def build_foreground(logos, title, layout, work, path):
+    """Transparent image with the phone frame, header and tagline, drawn on top of
+    the video. The title and tagline are left out when their size is 0."""
+    H = layout.height
+    if layout.phone_h:
+        # The frame padded to the Short is the canvas, as overlaying onto a
+        # transparent canvas loses alpha.
+        (x, y, w, h), _ = phone_rect(layout)
+        inputs = ["-i", str(PHONE_FRAME)]
+        chains = [f"[0:v]scale={w}:{h}:flags=lanczos,format=rgba,"
+                  f"pad={W}:{H}:{x}:{y}:color=black@0[canvas]"]
+    else:
+        inputs = ["-f", "lavfi", "-i", f"color=black@0:s={W}x{H},format=rgba"]
+        chains = ["[0:v]null[canvas]"]
+    if not layout.header:
+        run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains),
+             "-map", "[canvas]", "-frames:v", "1", str(path)])
+        return
     inputs += ["-i", str(logos / "default/logo-default.png")]
+    last = "canvas"
     logo_x = "(W-w)/2" if layout.logo_x is None else layout.logo_x
     text_x = "(w-text_w)/2" if layout.text_x is None else layout.text_x
-    chains.append(f"[{n}:v]scale=-1:{layout.logo_h}[main]")
-    chains.append(f"[{last}][main]overlay={logo_x}:{layout.logo_y}[hdr]")
+    chains.append(f"[{inputs.count('-i') - 1}:v]scale=-1:{layout.logo_h}[main]")
+    chains.append(f"[{last}][main]overlay={logo_x}:{layout.logo_y}:format=rgb[hdr]")
     # Text from files to avoid drawtext escaping issues.
     texts = {}
     for name, value in [("brand", "Moblin"), ("title", title), ("tagline", TAGLINE)]:
         texts[name] = work / f"{name}.txt"
         texts[name].write_text(value)
-    chains.append(
-        f"[hdr]drawtext=font='{FONT}\\:style=Bold':fontcolor=white:"
-        f"fontsize={layout.brand_size}:textfile='{texts['brand']}':"
-        f"x={text_x}:y={layout.brand_y}:shadowcolor=black@0.6:shadowx=3:shadowy=3,"
-        f"drawtext=font='{FONT}\\:style=Demi Bold':fontcolor={GREEN}:"
-        f"fontsize={layout.title_size}:textfile='{texts['title']}':"
-        f"x={text_x}:y={layout.title_y},"
-        f"drawtext=font='{FONT}':fontcolor=white@0.75:fontsize={layout.tagline_size}:"
-        f"textfile='{texts['tagline']}':x=(w-text_w)/2:y={layout.tagline_y}[out]")
+    draws = [f"drawtext=font='{FONT}\\:style=Bold':fontcolor=white:"
+             f"fontsize={layout.brand_size}:textfile='{texts['brand']}':"
+             f"x={text_x}:y={layout.brand_y}:shadowcolor=black@0.6:shadowx=3:shadowy=3"]
+    if layout.title_size:
+        draws.append(f"drawtext=font='{FONT}\\:style=Demi Bold':fontcolor={GREEN}:"
+                     f"fontsize={layout.title_size}:textfile='{texts['title']}':"
+                     f"x={text_x}:y={layout.title_y}:shadowcolor=black@0.6:shadowx=2:shadowy=2")
+    if layout.tagline_size:
+        draws.append(f"drawtext=font='{FONT}':fontcolor=white@0.75:"
+                     f"fontsize={layout.tagline_size}:textfile='{texts['tagline']}':"
+                     f"x=(w-text_w)/2:y={layout.tagline_y}:"
+                     f"shadowcolor=black@0.6:shadowx=2:shadowy=2")
+    chains.append(f"[hdr]{','.join(draws)}[out]")
     run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains),
          "-map", "[out]", "-frames:v", "1", str(path)])
 
 
-def render(src, start, end, side_crop, src_w, src_h, layout, bg, ass, output):
-    crop_w = src_w - 2 * side_crop
-    vid_h = round(W * src_h / crop_w / 2) * 2
-    fc = (f"[1:v]crop={crop_w}:{src_h}:{side_crop}:0,scale={W}:{vid_h}:flags=lanczos,setsar=1[v];"
-          f"[0:v][v]overlay=0:{layout.vid_y}:shortest=1,ass='{ass}',format=yuv420p[out]")
+def phone_rect(layout):
+    """Position and size of the iPhone frame, and of its screen, in the Short."""
+    scale = layout.phone_h / PHONE_FRAME_SIZE[1]
+    w = round(PHONE_FRAME_SIZE[0] * scale / 2) * 2
+    x, y = (W - w) // 2, layout.vid_y
+    sx, sy, sw, sh = PHONE_SCREEN
+    return (x, y, w, layout.phone_h), (x + sx * scale, y + sy * scale, sw * scale, sh * scale)
+
+
+def build_corner_mask(width, height, radius, path):
+    """White rounded rectangle on black, used as the video's alpha channel."""
+    r = radius
+    dx = f"max(abs(X-{width / 2 - 0.5})-{width / 2 - r},0)"
+    dy = f"max(abs(Y-{height / 2 - 0.5})-{height / 2 - r},0)"
+    run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", f"color=black:s={width}x{height}",
+         "-vf", f"format=gray,geq=lum='255*clip({r}-hypot({dx},{dy})+0.5,0,1)'",
+         "-frames:v", "1", str(path)])
+
+
+def video_rect(crop_w, crop_h, layout):
+    """Position and size (x, y, width, height) of the video in the Short."""
+    if layout.phone_h is None:
+        return 0, layout.vid_y, W, round(W * crop_h / crop_w / 2) * 2
+    # Cover the phone screen, any overflow is hidden by the frame.
+    _, (sx, sy, sw, sh) = phone_rect(layout)
+    scale = max(sw / crop_w, sh / crop_h)
+    w = math.ceil(crop_w * scale / 2) * 2
+    h = math.ceil(crop_h * scale / 2) * 2
+    return round(sx + (sw - w) / 2), round(sy + (sh - h) / 2), w, h
+
+
+def blur_chain(blurs, start, inp, prefix):
+    """Filters blurring the given regions of stream inp. Returns (filters, output)."""
+    chains, last = [], inp
+    for i, b in enumerate(blurs):
+        radius = max(1, min(b.w, b.h) // 8)
+        chains.append(f"[{last}]split[{prefix}a{i}][{prefix}b{i}]")
+        chains.append(f"[{prefix}b{i}]crop={b.w}:{b.h}:{b.x}:{b.y},"
+                      f"boxblur=luma_radius={radius}:luma_power=4:"
+                      f"chroma_radius={max(1, radius // 2)}:chroma_power=4[{prefix}c{i}]")
+        chains.append(f"[{prefix}a{i}][{prefix}c{i}]overlay={b.x}:{b.y}:"
+                      f"enable='between(t,{b.start - start},{b.end - start})'[{prefix}d{i}]")
+        last = f"{prefix}d{i}"
+    return chains, last
+
+
+def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
+    crop_x, crop_y, crop_w, crop_h = crop
+    vid_x, vid_y, vid_w, vid_h = video_rect(crop_w, crop_h, layout)
+    chains, last = blur_chain(blurs, start, "1:v", "bl")
+    chains.append(f"[{last}]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
+                  f"scale={vid_w}:{vid_h}:flags=lanczos,setsar=1[v]")
+    if mask:
+        # Round the corners to the phone screen's.
+        chains.append("[v]format=yuva420p[va];[3:v]format=gray[m];[va][m]alphamerge[vm]")
+        video = "vm"
+    else:
+        video = "v"
+    chains.append(f"[0:v][{video}]overlay={vid_x}:{vid_y}:shortest=1[bv]")
+    chains.append(f"[bv][2:v]overlay=0:0,ass='{ass}',format=yuv420p[out]")
     trim = ["-ss", str(start)] + (["-to", str(end)] if end else [])
     run(["ffmpeg", "-v", "error", "-y",
          "-loop", "1", "-framerate", "60", "-i", str(bg),
          *trim, "-i", str(src),
-         "-filter_complex", fc, "-map", "[out]", "-map", "1:a",
+         "-loop", "1", "-framerate", "60", "-i", str(fg),
+         *(["-loop", "1", "-i", str(mask)] if mask else []),
+         "-filter_complex", ";".join(chains), "-map", "[out]", "-map", "1:a",
          "-r", "60", "-c:v", "libx264", "-preset", "slow", "-crf", "18",
          "-profile:v", "high", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
@@ -318,8 +519,9 @@ def render(src, start, end, side_crop, src_w, src_h, layout, bg, ass, output):
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("input", type=Path, help="Landscape screen recording.")
-    parser.add_argument("--title", required=True, help="Title shown below the Moblin logo.")
+    parser.add_argument("input", type=Path, help="Landscape or portrait screen recording.")
+    parser.add_argument("--title", help="Title shown below the Moblin logo. Not shown, "
+                        "and not needed, for portrait recordings.")
     parser.add_argument("--aspect", nargs="+", choices=LAYOUTS, default=["9:16"],
                         help="Aspect ratios to make (default: 9:16).")
     parser.add_argument("-o", "--output", type=Path,
@@ -330,7 +532,16 @@ def main():
                         help="Start time in seconds, to cut an unwanted intro.")
     parser.add_argument("--end", type=float, help="End time in seconds.")
     parser.add_argument("--side-crop", type=int,
-                        help="Pixels to crop on each side (default: right black bar width).")
+                        help="Pixels to crop on each side (default: right black bar width "
+                        "for landscape recordings, 0 for portrait).")
+    parser.add_argument("--top-crop", type=int, default=0,
+                        help="Pixels to crop at the top, e.g. the iPhone status bar.")
+    parser.add_argument("--bottom-crop", type=int, default=0,
+                        help="Pixels to crop at the bottom.")
+    parser.add_argument("--blur", type=parse_blur, action="append", default=[],
+                        metavar="X:Y:W:H:START:END",
+                        help="Blur a region (recording pixels, before cropping) from START "
+                        "to END seconds (recording time). Can be given several times.")
     parser.add_argument("--logos", type=Path, default=DEFAULT_LOGOS,
                         help=f"Moblin logos directory (default: {DEFAULT_LOGOS}).")
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL,
@@ -348,10 +559,19 @@ def main():
     captions_path = base.with_suffix(".captions.txt")
 
     src_w, src_h = probe_size(args.input)
+    portrait = src_h > src_w
+    layouts = PORTRAIT_LAYOUTS if portrait else LAYOUTS
+    for aspect in args.aspect:
+        if aspect not in layouts:
+            parser.error(f"--aspect {aspect} is not supported for portrait recordings")
+        if layouts[aspect].title_size and not args.title:
+            parser.error("--title is required")
     side_crop = args.side_crop
     if side_crop is None:
-        side_crop = detect_right_bar(args.input, src_w)
-        print(f"Detected right black bar: {side_crop}px", file=sys.stderr)
+        side_crop = 0 if portrait else detect_right_bar(args.input, src_w)
+        print(f"Side crop: {side_crop}px", file=sys.stderr)
+    crop = (side_crop, args.top_crop, src_w - 2 * side_crop,
+            src_h - args.top_crop - args.bottom_crop)
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -367,16 +587,26 @@ def main():
             print(f"Wrote {captions_path}, edit it to fix captions.", file=sys.stderr)
         groups = load_captions(words, captions_path)
 
-        vid_h = round(W * src_h / (src_w - 2 * side_crop) / 2) * 2
         for aspect in args.aspect:
-            layout = LAYOUTS[aspect]
+            layout = layouts[aspect]
             output = args.output or base.with_stem(base.stem + layout.suffix)
+            _, vid_y, vid_w, vid_h = video_rect(crop[2], crop[3], layout)
             ass = work / "captions.ass"
-            write_ass(groups, layout, layout.vid_y + vid_h + layout.caption_gap, ass)
+            caption_y = layout.caption_y
+            if caption_y is None:
+                caption_y = vid_y + vid_h + layout.caption_gap
+            write_ass(groups, layout, caption_y, ass)
             bg = work / "background.png"
-            build_background(args.logos, args.title, layout, work, bg)
-            render(args.input, args.start, args.end, side_crop, src_w, src_h, layout,
-                   bg, ass, output)
+            build_background(args.logos, layout, bg)
+            fg = work / "foreground.png"
+            build_foreground(args.logos, args.title or "", layout, work, fg)
+            mask = None
+            if layout.phone_h:
+                mask = work / "mask.png"
+                radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
+                build_corner_mask(vid_w, vid_h, radius, mask)
+            render(args.input, args.start, args.end, crop, args.blur, layout,
+                   bg, fg, mask, ass, output)
             print(f"Wrote {output}", file=sys.stderr)
 
 
