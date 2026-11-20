@@ -3,7 +3,7 @@
 
 A landscape recording is cropped on both sides (by default by the width of the
 black unsafe-area bar on the right), scaled to fill the 1080 pixels wide Short
-and placed on a Moblin themed background with a title at the top and
+and placed on a subtle Moblin themed background with a title at the top and
 word-highlighted captions below the video. A portrait recording (iPhone held
 upright) is instead shown on the screen of an iPhone, almost as tall as the
 Short, with the captions drawn on top of it (no logo, title or tagline). Only
@@ -128,6 +128,12 @@ BACKGROUND_LOGOS = [
     ("looking/logo-looking.png", 200, 40, 1700, -10, 0.10),
     ("party/logo-party.png", 230, 830, 1660, 12, 0.10),
 ]
+# Multiplied with the logo opacities above.
+BACKGROUND_LOGO_OPACITY = 0.5
+# Logo color saturation, 1 is unchanged.
+BACKGROUND_LOGO_SATURATION = 0.6
+# Diagonal gradient from the top left to the bottom right corner (RGB).
+BACKGROUND_COLORS = ((0x0f, 0x18, 0x12), (0x17, 0x11, 0x20))
 
 
 def run(cmd, **kwargs):
@@ -364,10 +370,14 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 
 
 def build_background(logos, layout, path):
-    """Gradient with faint Moblin logos, behind the video."""
+    """Dark gradient with faint Moblin logos, behind the video."""
     H = layout.height
+    # ffmpeg's gradients source is randomized, so draw the gradient with geq.
+    t = "clip((X*W+Y*H)/(W*W+H*H),0,1)"
+    (r0, g0, b0), (r1, g1, b1) = BACKGROUND_COLORS
     inputs = ["-f", "lavfi", "-i",
-              f"gradients=s={W}x{H}:c0=0x0d2614:c1=0x241036:x0=0:y0=0:x1={W}:y1={H}:d=1:r=1"]
+              f"color=c=black:s={W}x{H}:d=1:r=1,format=rgba,"
+              f"geq=r='{r0}+{r1 - r0}*{t}':g='{g0}+{g1 - g0}*{t}':b='{b0}+{b1 - b0}*{t}':a=255"]
     chains = []
     last = "0:v"
     for i, (logo, size, x, y, angle, alpha) in enumerate(BACKGROUND_LOGOS, start=1):
@@ -378,9 +388,9 @@ def build_background(logos, layout, path):
         size, y = scaled, round(y * H / 1920)
         rad = f"{angle}*PI/180"
         chains.append(
-            f"[{i}:v]scale={size}:-1,format=rgba,"
+            f"[{i}:v]scale={size}:-1,format=rgba,hue=s={BACKGROUND_LOGO_SATURATION},"
             f"rotate={rad}:c=none:ow=rotw({rad}):oh=roth({rad}),"
-            f"colorchannelmixer=aa={alpha}[l{i}]")
+            f"colorchannelmixer=aa={alpha * BACKGROUND_LOGO_OPACITY:.3f}[l{i}]")
         chains.append(f"[{last}][l{i}]overlay={x}:{y}[b{i}]")
         last = f"b{i}"
     if layout.phone_h:
