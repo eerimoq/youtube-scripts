@@ -110,11 +110,11 @@ PORTRAIT_LAYOUTS = {
     # The recording on an iPhone with only captions on top of it. vid_y is the
     # top of the phone. The phone is kept clear of YouTube's buttons on the
     # right, and the room for YouTube's title and channel overlay is left at the
-    # bottom. The captions end just above Moblin's quick buttons.
+    # bottom. The captions end a bit above Moblin's quick buttons.
     "9:16": Layout(height=1920, suffix="-9x16", logo_h=0, logo_x=None, logo_y=0,
                    text_x=None, brand_size=0, brand_y=0, title_size=0, title_y=0,
-                   vid_y=90, caption_gap=0, caption_size=80, tagline_size=0,
-                   tagline_y=0, bg_logo_scale=1.0, phone_h=1640, caption_bottom=1455,
+                   vid_y=90, caption_gap=0, caption_size=88, tagline_size=0,
+                   tagline_y=0, bg_logo_scale=1.0, phone_h=1640, caption_bottom=1395,
                    header=False),
 }
 
