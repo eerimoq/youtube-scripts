@@ -97,21 +97,25 @@ class Layout:
     caption_bottom: int | None = None  # Bottom of the captions, used instead of caption_y.
     header: bool = True  # False leaves out the logo, title and tagline.
     thumbnail_title_size: int = 0  # Font size of the big title on thumbnails.
+    thumbnail_gap: int = 0  # Space above and below the video on thumbnails.
 
 
 LAYOUTS = {
     "9:16": Layout(height=1920, suffix="-9x16", logo_h=230, logo_x=None, logo_y=80,
                    text_x=None, brand_size=100, brand_y=355, title_size=56, title_y=480,
                    vid_y=630, caption_gap=70, caption_size=92, tagline_size=40,
-                   tagline_y=1590, bg_logo_scale=1.0, thumbnail_title_size=130),
+                   tagline_y=1590, bg_logo_scale=1.0, thumbnail_title_size=130,
+                   thumbnail_gap=120),
     "3:4": Layout(height=1440, suffix="-3x4", logo_h=155, logo_x=None, logo_y=45,
                   text_x=None, brand_size=78, brand_y=235, title_size=50, title_y=330,
                   vid_y=445, caption_gap=90, caption_size=84, tagline_size=36,
-                  tagline_y=1340, bg_logo_scale=0.85, thumbnail_title_size=110),
+                  tagline_y=1340, bg_logo_scale=0.85, thumbnail_title_size=110,
+                  thumbnail_gap=115),
     "1:1": Layout(height=1080, suffix="-1x1", logo_h=150, logo_x=60, logo_y=25,
                   text_x=235, brand_size=80, brand_y=30, title_size=48, title_y=125,
                   vid_y=200, caption_gap=35, caption_size=72, tagline_size=32,
-                  tagline_y=1010, bg_logo_scale=0.7, thumbnail_title_size=88),
+                  tagline_y=1010, bg_logo_scale=0.7, thumbnail_title_size=88,
+                  thumbnail_gap=60),
 }
 
 # Layouts for portrait recordings, which are too tall to fill the width.
@@ -581,15 +585,13 @@ def arrow_drawing(arrow, crop, layout, shaft=28, head_w=88, head_l=76):
     return "m " + " l ".join(f"{px} {py}" for px, py in points)
 
 
-def write_title_ass(title, arrows, layout, crop, path):
-    """The thumbnail title in caption style, centered between the video and the
-    tagline, or ending where the captions end on a phone. \\N breaks a line and
-    *words* are green. The arrows are drawn below the title."""
+def write_title_ass(title, arrows, layout, crop, path, title_y=0):
+    """The thumbnail title in caption style, with its top at title_y, or ending
+    where the captions end on a phone. \\N breaks a line and *words* are green.
+    The arrows are drawn below the title."""
     if layout.caption_bottom is None:
-        _, vid_y, _, vid_h = video_rect(crop[2], crop[3], layout)
-        bottom = layout.tagline_y if layout.tagline_size else layout.height
-        alignment, margin = 5, 0
-        pos = f"{{\\pos({W // 2},{round((vid_y + vid_h + bottom) / 2)})}}"
+        alignment, margin = 8, 0
+        pos = f"{{\\pos({W // 2},{title_y})}}"
     else:
         alignment, margin = 2, layout.height - layout.caption_bottom
         pos = ""
@@ -742,6 +744,40 @@ def main():
             print(f"Wrote {output}", file=sys.stderr)
 
 
+def content_rows(inputs, vf, is_content):
+    """First and last row of an image rendered by ffmpeg (as gray, W pixels
+    wide) with a pixel for which is_content(value) is true."""
+    raw = subprocess.run(["ffmpeg", "-v", "error", *inputs, "-vf", f"{vf},format=gray",
+                          "-frames:v", "1", "-f", "rawvideo", "-"],
+                         check=True, capture_output=True).stdout
+    rows = [y for y in range(len(raw) // W)
+            if any(map(is_content, raw[y * W:(y + 1) * W]))]
+    return rows[0], rows[-1]
+
+
+def space_thumbnail(title, layout, crop, fg, work):
+    """Put the video and the title thumbnail_gap below the header and the video
+    respectively. Half of the remaining space moves the header down, the other
+    half is left between the title and the tagline. Returns how far to move the
+    header down, the layout with the new video position and the title's y."""
+    _, vid_y, _, vid_h = video_rect(crop[2], crop[3], layout)
+    ass = work / "measure.ass"
+    write_title_ass(title, [], layout, crop, ass)
+    title_top, title_bottom = content_rows(
+        ["-f", "lavfi", "-i", f"color=gray:s={W}x{layout.height}"], f"ass='{ass}'",
+        lambda v: abs(v - 128) > 32)
+    ink = lambda v: v > 32
+    header_bottom = content_rows(["-i", str(fg)], f"alphaextract,crop=iw:{vid_y}:0:0", ink)[1]
+    below = vid_y + vid_h
+    tagline_top = below + content_rows(["-i", str(fg)], f"alphaextract,crop=iw:ih-{below}:0:{below}",
+                                       ink)[0]
+    gap = layout.thumbnail_gap
+    spare = tagline_top - header_bottom - vid_h - (title_bottom - title_top) - 2 * gap
+    header_dy = max(round((spare - gap) / 2), 0)
+    vid_y = header_bottom + header_dy + gap
+    return header_dy, replace(layout, vid_y=vid_y), vid_y + vid_h + gap - title_top
+
+
 def make_thumbnails(args, layouts, crop, base, work):
     time = args.start + args.thumbnail / FPS  # In the recording.
     for aspect in args.aspect:
@@ -762,8 +798,14 @@ def make_thumbnails(args, layouts, crop, base, work):
             mask = work / "mask.png"
             radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
             build_corner_mask(vid_w, vid_h, radius, mask)
+        title_y = 0
+        if layout.phone_h is None:
+            header_dy, layout, title_y = space_thumbnail(args.title, layout, crop, fg, work)
+            header = replace(header, logo_y=header.logo_y + header_dy,
+                             brand_y=header.brand_y + header_dy)
+            build_foreground(args.logos, "", header, work, fg)
         ass = work / "title.ass"
-        write_title_ass(args.title, args.arrow, layout, crop, ass)
+        write_title_ass(args.title, args.arrow, layout, crop, ass, title_y)
         render_thumbnail(args.input, time, crop, args.blur, layout,
                          bg, fg, mask, ass, output)
         print(f"Wrote {output}", file=sys.stderr)
