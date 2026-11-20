@@ -16,6 +16,13 @@ The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
 1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
 recording. Several aspect ratios can be given at once.
 
+Thumbnails are made in two steps. --thumbnail-frames writes a contact sheet of
+numbered candidate frames (shorts/<name>/<name>-thumbnail-frames.jpg) to pick
+from. --thumbnail SECONDS then writes shorts/<name>/<name>-thumbnail-<aspect>.jpg
+from the frame at that time: the Short's layout without captions and with the
+title in big letters below the video (on top of the phone for portrait
+recordings). Words in the title wrapped in *asterisks* are green.
+
 Each Short gets its own directory, shorts/<name>/, holding all its videos and
 caption files. Captions come from whisper.cpp. The first run writes two files
 next to the output video:
@@ -36,7 +43,7 @@ Example:
 import argparse
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import subprocess
 import sys
 import tempfile
@@ -52,6 +59,7 @@ W = 1080
 FONT = "Avenir Next"
 GREEN = "0x1db954"
 GREEN_ASS = "&H0054B91D&"  # GREEN in ASS BGR order
+ARROW_ASS = "&H0000D4FF&"  # Yellow thumbnail arrows, in ASS BGR order.
 TAGLINE = "Free IRL streaming app for iPhone"
 
 # Portrait iPhone 15 Pro Max frame with a transparent screen (from Moblin's
@@ -88,21 +96,22 @@ class Layout:
     caption_y: int | None = None  # Top of the captions. None puts them below the video.
     caption_bottom: int | None = None  # Bottom of the captions, used instead of caption_y.
     header: bool = True  # False leaves out the logo, title and tagline.
+    thumbnail_title_size: int = 0  # Font size of the big title on thumbnails.
 
 
 LAYOUTS = {
-    "9:16": Layout(height=1920, suffix="-9x16", logo_h=250, logo_x=None, logo_y=60,
-                   text_x=None, brand_size=100, brand_y=330, title_size=56, title_y=455,
-                   vid_y=600, caption_gap=70, caption_size=92, tagline_size=40,
-                   tagline_y=1590, bg_logo_scale=1.0),
-    "3:4": Layout(height=1440, suffix="-3x4", logo_h=170, logo_x=None, logo_y=30,
-                  text_x=None, brand_size=78, brand_y=205, title_size=50, title_y=305,
-                  vid_y=420, caption_gap=90, caption_size=84, tagline_size=36,
-                  tagline_y=1340, bg_logo_scale=0.85),
+    "9:16": Layout(height=1920, suffix="-9x16", logo_h=230, logo_x=None, logo_y=80,
+                   text_x=None, brand_size=100, brand_y=355, title_size=56, title_y=480,
+                   vid_y=630, caption_gap=70, caption_size=92, tagline_size=40,
+                   tagline_y=1590, bg_logo_scale=1.0, thumbnail_title_size=130),
+    "3:4": Layout(height=1440, suffix="-3x4", logo_h=155, logo_x=None, logo_y=45,
+                  text_x=None, brand_size=78, brand_y=235, title_size=50, title_y=330,
+                  vid_y=445, caption_gap=90, caption_size=84, tagline_size=36,
+                  tagline_y=1340, bg_logo_scale=0.85, thumbnail_title_size=110),
     "1:1": Layout(height=1080, suffix="-1x1", logo_h=150, logo_x=60, logo_y=25,
                   text_x=235, brand_size=80, brand_y=30, title_size=48, title_y=125,
                   vid_y=200, caption_gap=35, caption_size=72, tagline_size=32,
-                  tagline_y=1010, bg_logo_scale=0.7),
+                  tagline_y=1010, bg_logo_scale=0.7, thumbnail_title_size=88),
 }
 
 # Layouts for portrait recordings, which are too tall to fill the width.
@@ -115,7 +124,7 @@ PORTRAIT_LAYOUTS = {
                    text_x=None, brand_size=0, brand_y=0, title_size=0, title_y=0,
                    vid_y=90, caption_gap=0, caption_size=88, tagline_size=0,
                    tagline_y=0, bg_logo_scale=1.0, phone_h=1640, caption_bottom=1395,
-                   header=False),
+                   header=False, thumbnail_title_size=120),
 }
 
 # (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
@@ -499,7 +508,10 @@ def blur_chain(blurs, start, inp, prefix):
     return chains, last
 
 
-def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
+def compose(start, crop, blurs, layout, mask):
+    """Filters putting the recording (input 1, starting at start seconds) on the
+    background (input 0), with the foreground (input 2) on top and the corner
+    mask (input 3) applied, if any. The output is [fv]."""
     crop_x, crop_y, crop_w, crop_h = crop
     vid_x, vid_y, vid_w, vid_h = video_rect(crop_w, crop_h, layout)
     chains, last = blur_chain(blurs, start, "1:v", "bl")
@@ -512,7 +524,13 @@ def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
     else:
         video = "v"
     chains.append(f"[0:v][{video}]overlay={vid_x}:{vid_y}:shortest=1[bv]")
-    chains.append(f"[bv][2:v]overlay=0:0,ass='{ass}',format=yuv420p[out]")
+    chains.append("[bv][2:v]overlay=0:0[fv]")
+    return chains
+
+
+def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
+    chains = compose(start, crop, blurs, layout, mask)
+    chains.append(f"[fv]ass='{ass}',format=yuv420p[out]")
     trim = ["-ss", str(start)] + (["-to", str(end)] if end else [])
     run(["ffmpeg", "-v", "error", "-y",
          "-loop", "1", "-framerate", "60", "-i", str(bg),
@@ -524,6 +542,121 @@ def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
          "-profile:v", "high", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
          str(output)])
+
+
+@dataclass
+class Arrow:
+    """A thumbnail arrow from the tail to the tip, in recording pixels."""
+    x1: int
+    y1: int
+    x2: int
+    y2: int
+
+
+def parse_arrow(value):
+    try:
+        return Arrow(*map(int, value.split(":")))
+    except (TypeError, ValueError):
+        raise argparse.ArgumentTypeError(f"expected X1:Y1:X2:Y2, got {value!r}")
+
+
+def arrow_drawing(arrow, crop, layout, shaft=28, head_w=88, head_l=76):
+    """ASS drawing commands of the arrow in Short pixels."""
+    crop_x, crop_y, crop_w, _ = crop
+    vid_x, vid_y, vid_w, _ = video_rect(crop[2], crop[3], layout)
+    scale = vid_w / crop_w
+    x1, y1, x2, y2 = (vid_x + (arrow.x1 - crop_x) * scale, vid_y + (arrow.y1 - crop_y) * scale,
+                      vid_x + (arrow.x2 - crop_x) * scale, vid_y + (arrow.y2 - crop_y) * scale)
+    length = math.hypot(x2 - x1, y2 - y1)
+    ux, uy = (x2 - x1) / length, (y2 - y1) / length
+    # Pointing right from (0, 0), then rotated and moved to the tail.
+    points = [(0, -shaft / 2), (length - head_l, -shaft / 2), (length - head_l, -head_w / 2),
+              (length, 0), (length - head_l, head_w / 2), (length - head_l, shaft / 2),
+              (0, shaft / 2)]
+    points = [(round(x1 + px * ux - py * uy), round(y1 + px * uy + py * ux))
+              for px, py in points]
+    return "m " + " l ".join(f"{px} {py}" for px, py in points)
+
+
+def write_title_ass(title, arrows, layout, crop, path):
+    """The thumbnail title in caption style, centered between the video and the
+    tagline, or ending where the captions end on a phone. \\N breaks a line and
+    *words* are green. The arrows are drawn below the title."""
+    if layout.caption_bottom is None:
+        _, vid_y, _, vid_h = video_rect(crop[2], crop[3], layout)
+        bottom = layout.tagline_y if layout.tagline_size else layout.height
+        alignment, margin = 5, 0
+        pos = f"{{\\pos({W // 2},{round((vid_y + vid_h + bottom) / 2)})}}"
+    else:
+        alignment, margin = 2, layout.height - layout.caption_bottom
+        pos = ""
+    parts = title.split("*")
+    if len(parts) % 2 == 0:
+        sys.exit(f"Unbalanced * in title {title!r}")
+    text = "".join(f"{{\\c{GREEN_ASS}}}{p}{{\\c&HFFFFFF&}}" if i % 2 else p
+                   for i, p in enumerate(parts))
+    path.write_text(f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {W}
+PlayResY: {layout.height}
+WrapStyle: 0
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Title,{FONT} Heavy,{layout.thumbnail_title_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,9,5,{alignment},50,50,{margin},1
+Style: Arrow,{FONT},20,{ARROW_ASS},{ARROW_ASS},&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,7,5,7,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+""" + "".join(
+        f"Dialogue: 0,0:00:00.00,0:00:10.00,Arrow,,0,0,0,,{{\\pos(0,0)\\p1}}"
+        f"{arrow_drawing(arrow, crop, layout)}{{\\p0}}\n" for arrow in arrows) + f"""\
+Dialogue: 1,0:00:00.00,0:00:10.00,Title,,0,0,0,,{pos}{text}
+""")
+
+
+def render_thumbnail(src, time, crop, blurs, layout, bg, fg, mask, ass, output):
+    """The frame at time seconds in the Short's layout, with the title."""
+    # A still image, as the video's first frame may come after the background's.
+    frame = ass.with_name("frame.png")
+    run(["ffmpeg", "-v", "error", "-y", "-ss", str(time), "-i", str(src),
+         "-frames:v", "1", str(frame)])
+    chains = compose(time, crop, blurs, layout, mask)
+    chains.append(f"[fv]ass='{ass}'[out]")
+    run(["ffmpeg", "-v", "error", "-y",
+         "-loop", "1", "-i", str(bg),
+         "-i", str(frame),
+         "-loop", "1", "-i", str(fg),
+         *(["-loop", "1", "-i", str(mask)] if mask else []),
+         "-filter_complex", ";".join(chains), "-map", "[out]",
+         "-frames:v", "1", "-q:v", "2", str(output)])
+
+
+def write_thumbnail_frames(src, times, crop, blurs, portrait, work, output):
+    """Contact sheet of the (cropped and blurred) recording at the given times,
+    each labeled with its number and time, to pick a thumbnail frame from."""
+    crop_x, crop_y, crop_w, crop_h = crop
+    if portrait:
+        cols, tile_h = 8, 560
+        tile_w = round(tile_h * crop_w / crop_h / 2) * 2
+    else:
+        cols, tile_w = 4, 640
+        tile_h = round(tile_w * crop_h / crop_w / 2) * 2
+    for i, t in enumerate(times, start=1):
+        label = work / f"label{i}.txt"
+        label.write_text(f"{i}  {t:.1f}s")
+        chains, last = blur_chain(blurs, t, "0:v", "bl")
+        chains.append(f"[{last}]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
+                      f"scale={tile_w}:{tile_h}:flags=lanczos,setsar=1,"
+                      f"drawtext=font='{FONT}\\:style=Bold':fontsize=34:fontcolor=white:"
+                      f"textfile='{label}':x=10:y=10:box=1:boxcolor=black@0.7:boxborderw=8[out]")
+        run(["ffmpeg", "-v", "error", "-y", "-ss", str(t), "-i", str(src),
+             "-filter_complex", ";".join(chains), "-map", "[out]", "-frames:v", "1",
+             str(work / f"frame{i:03d}.png")])
+    rows = math.ceil(len(times) / cols)
+    run(["ffmpeg", "-v", "error", "-y", "-framerate", "1", "-i", str(work / "frame%03d.png"),
+         "-vf", f"tile={cols}x{rows}:padding=8:margin=8:color=0x202020",
+         "-frames:v", "1", "-q:v", "3", str(output)])
 
 
 def main():
@@ -558,6 +691,18 @@ def main():
                         help=f"whisper.cpp model (default: {DEFAULT_MODEL}).")
     parser.add_argument("--retranscribe", action="store_true",
                         help="Run whisper again, e.g. after changing --start or --end.")
+    thumbnail = parser.add_mutually_exclusive_group()
+    thumbnail.add_argument("--thumbnail-frames", type=int, nargs="?", const=24, metavar="N",
+                           help="Instead of the Short, write a contact sheet of N (default: "
+                           "24) numbered candidate frames for the thumbnail.")
+    thumbnail.add_argument("--thumbnail", type=float, metavar="SECONDS",
+                           help="Instead of the Short, write a thumbnail with the frame at "
+                           "SECONDS (recording time, as shown on the contact sheet).")
+    parser.add_argument("--arrow", type=parse_arrow, action="append", default=[],
+                        metavar="X1:Y1:X2:Y2",
+                        help="Thumbnail only: draw an arrow from X1:Y1 to X2:Y2 (recording "
+                        "pixels, before cropping), e.g. at the buttons the Short is about. "
+                        "Can be given several times.")
     args = parser.parse_args()
     if args.output and len(args.aspect) > 1:
         parser.error("--output can only be used with a single --aspect")
@@ -574,7 +719,7 @@ def main():
     for aspect in args.aspect:
         if aspect not in layouts:
             parser.error(f"--aspect {aspect} is not supported for portrait recordings")
-        if layouts[aspect].title_size and not args.title:
+        if (layouts[aspect].title_size or args.thumbnail is not None) and not args.title:
             parser.error("--title is required")
     side_crop = args.side_crop
     if side_crop is None:
@@ -582,6 +727,11 @@ def main():
         print(f"Side crop: {side_crop}px", file=sys.stderr)
     crop = (side_crop, args.top_crop, src_w - 2 * side_crop,
             src_h - args.top_crop - args.bottom_crop)
+
+    if args.thumbnail_frames is not None or args.thumbnail is not None:
+        with tempfile.TemporaryDirectory() as tmp:
+            make_thumbnails(args, layouts, crop, portrait, base, Path(tmp))
+        return
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -618,6 +768,40 @@ def main():
             render(args.input, args.start, args.end, crop, args.blur, layout,
                    bg, fg, mask, ass, output)
             print(f"Wrote {output}", file=sys.stderr)
+
+
+def make_thumbnails(args, layouts, crop, portrait, base, work):
+    if args.thumbnail_frames is not None:
+        end = args.end or probe_duration(args.input)
+        step = (end - args.start) / args.thumbnail_frames
+        times = [args.start + (i + 0.5) * step for i in range(args.thumbnail_frames)]
+        output = base.with_stem(base.stem + "-thumbnail-frames").with_suffix(".jpg")
+        write_thumbnail_frames(args.input, times, crop, args.blur, portrait, work, output)
+        print(f"Wrote {output}", file=sys.stderr)
+        return
+    for aspect in args.aspect:
+        layout = layouts[aspect]
+        output = base.with_stem(base.stem + "-thumbnail" + layout.suffix).with_suffix(".jpg")
+        bg = work / "background.png"
+        build_background(args.logos, layout, bg)
+        # The title is drawn big below the video instead of in the header. The
+        # brand next to the logo (1:1) is centered on it instead.
+        header = replace(layout, title_size=0)
+        if layout.text_x is not None:
+            header.brand_y = layout.logo_y + round((layout.logo_h - layout.brand_size * 1.2) / 2)
+        fg = work / "foreground.png"
+        build_foreground(args.logos, "", header, work, fg)
+        mask = None
+        if layout.phone_h:
+            _, _, vid_w, vid_h = video_rect(crop[2], crop[3], layout)
+            mask = work / "mask.png"
+            radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
+            build_corner_mask(vid_w, vid_h, radius, mask)
+        ass = work / "title.ass"
+        write_title_ass(args.title, args.arrow, layout, crop, ass)
+        render_thumbnail(args.input, args.thumbnail, crop, args.blur, layout,
+                         bg, fg, mask, ass, output)
+        print(f"Wrote {output}", file=sys.stderr)
 
 
 if __name__ == "__main__":
