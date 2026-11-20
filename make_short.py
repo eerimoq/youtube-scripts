@@ -16,12 +16,11 @@ The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
 1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
 recording. Several aspect ratios can be given at once.
 
-Thumbnails are made in two steps. --thumbnail-frames writes a contact sheet of
-numbered candidate frames (shorts/<name>/<name>-thumbnail-frames.jpg) to pick
-from. --thumbnail SECONDS then writes shorts/<name>/<name>-thumbnail-<aspect>.jpg
-from the frame at that time: the Short's layout without captions and with the
-title in big letters below the video (on top of the phone for portrait
-recordings). Words in the title wrapped in *asterisks* are green.
+--thumbnail FRAME writes shorts/<name>/<name>-thumbnail-<aspect>.jpg instead of
+the Short, from the given frame of the Short (e.g. found by stepping through it
+in mpv): the Short's layout without captions and with the title in big letters
+below the video (on top of the phone for portrait recordings). Words in the
+title wrapped in *asterisks* are green. --arrow points at something in it.
 
 Each Short gets its own directory, shorts/<name>/, holding all its videos and
 caption files. Captions come from whisper.cpp. The first run writes two files
@@ -56,6 +55,7 @@ DEFAULT_MODEL = Path.home() / ".cache/whisper.cpp/ggml-small.en.bin"
 MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.en.bin"
 
 W = 1080
+FPS = 60  # Of the Short.
 FONT = "Avenir Next"
 GREEN = "0x1db954"
 GREEN_ASS = "&H0054B91D&"  # GREEN in ASS BGR order
@@ -538,7 +538,7 @@ def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
          "-loop", "1", "-framerate", "60", "-i", str(fg),
          *(["-loop", "1", "-i", str(mask)] if mask else []),
          "-filter_complex", ";".join(chains), "-map", "[out]", "-map", "1:a",
-         "-r", "60", "-c:v", "libx264", "-preset", "slow", "-crf", "18",
+         "-r", str(FPS), "-c:v", "libx264", "-preset", "slow", "-crf", "18",
          "-profile:v", "high", "-pix_fmt", "yuv420p",
          "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
          str(output)])
@@ -551,17 +551,20 @@ class Arrow:
     y1: int
     x2: int
     y2: int
+    size: float = 1.0  # Scales the arrow's thickness and head.
 
 
 def parse_arrow(value):
     try:
-        return Arrow(*map(int, value.split(":")))
+        *points, size = value.split(":") if value.count(":") == 4 else value.split(":") + ["1"]
+        return Arrow(*map(int, points), float(size))
     except (TypeError, ValueError):
-        raise argparse.ArgumentTypeError(f"expected X1:Y1:X2:Y2, got {value!r}")
+        raise argparse.ArgumentTypeError(f"expected X1:Y1:X2:Y2[:SIZE], got {value!r}")
 
 
 def arrow_drawing(arrow, crop, layout, shaft=28, head_w=88, head_l=76):
     """ASS drawing commands of the arrow in Short pixels."""
+    shaft, head_w, head_l = (v * arrow.size for v in (shaft, head_w, head_l))
     crop_x, crop_y, crop_w, _ = crop
     vid_x, vid_y, vid_w, _ = video_rect(crop[2], crop[3], layout)
     scale = vid_w / crop_w
@@ -632,33 +635,6 @@ def render_thumbnail(src, time, crop, blurs, layout, bg, fg, mask, ass, output):
          "-frames:v", "1", "-q:v", "2", str(output)])
 
 
-def write_thumbnail_frames(src, times, crop, blurs, portrait, work, output):
-    """Contact sheet of the (cropped and blurred) recording at the given times,
-    each labeled with its number and time, to pick a thumbnail frame from."""
-    crop_x, crop_y, crop_w, crop_h = crop
-    if portrait:
-        cols, tile_h = 8, 560
-        tile_w = round(tile_h * crop_w / crop_h / 2) * 2
-    else:
-        cols, tile_w = 4, 640
-        tile_h = round(tile_w * crop_h / crop_w / 2) * 2
-    for i, t in enumerate(times, start=1):
-        label = work / f"label{i}.txt"
-        label.write_text(f"{i}  {t:.1f}s")
-        chains, last = blur_chain(blurs, t, "0:v", "bl")
-        chains.append(f"[{last}]crop={crop_w}:{crop_h}:{crop_x}:{crop_y},"
-                      f"scale={tile_w}:{tile_h}:flags=lanczos,setsar=1,"
-                      f"drawtext=font='{FONT}\\:style=Bold':fontsize=34:fontcolor=white:"
-                      f"textfile='{label}':x=10:y=10:box=1:boxcolor=black@0.7:boxborderw=8[out]")
-        run(["ffmpeg", "-v", "error", "-y", "-ss", str(t), "-i", str(src),
-             "-filter_complex", ";".join(chains), "-map", "[out]", "-frames:v", "1",
-             str(work / f"frame{i:03d}.png")])
-    rows = math.ceil(len(times) / cols)
-    run(["ffmpeg", "-v", "error", "-y", "-framerate", "1", "-i", str(work / "frame%03d.png"),
-         "-vf", f"tile={cols}x{rows}:padding=8:margin=8:color=0x202020",
-         "-frames:v", "1", "-q:v", "3", str(output)])
-
-
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -691,18 +667,14 @@ def main():
                         help=f"whisper.cpp model (default: {DEFAULT_MODEL}).")
     parser.add_argument("--retranscribe", action="store_true",
                         help="Run whisper again, e.g. after changing --start or --end.")
-    thumbnail = parser.add_mutually_exclusive_group()
-    thumbnail.add_argument("--thumbnail-frames", type=int, nargs="?", const=24, metavar="N",
-                           help="Instead of the Short, write a contact sheet of N (default: "
-                           "24) numbered candidate frames for the thumbnail.")
-    thumbnail.add_argument("--thumbnail", type=float, metavar="SECONDS",
-                           help="Instead of the Short, write a thumbnail with the frame at "
-                           "SECONDS (recording time, as shown on the contact sheet).")
+    parser.add_argument("--thumbnail", type=int, metavar="FRAME",
+                        help="Instead of the Short, write a thumbnail with the given frame "
+                        f"number of the Short ({FPS} fps, counted from 0 like mpv does).")
     parser.add_argument("--arrow", type=parse_arrow, action="append", default=[],
-                        metavar="X1:Y1:X2:Y2",
+                        metavar="X1:Y1:X2:Y2[:SIZE]",
                         help="Thumbnail only: draw an arrow from X1:Y1 to X2:Y2 (recording "
                         "pixels, before cropping), e.g. at the buttons the Short is about. "
-                        "Can be given several times.")
+                        "SIZE scales its thickness (default: 1). Can be given several times.")
     args = parser.parse_args()
     if args.output and len(args.aspect) > 1:
         parser.error("--output can only be used with a single --aspect")
@@ -728,9 +700,9 @@ def main():
     crop = (side_crop, args.top_crop, src_w - 2 * side_crop,
             src_h - args.top_crop - args.bottom_crop)
 
-    if args.thumbnail_frames is not None or args.thumbnail is not None:
+    if args.thumbnail is not None:
         with tempfile.TemporaryDirectory() as tmp:
-            make_thumbnails(args, layouts, crop, portrait, base, Path(tmp))
+            make_thumbnails(args, layouts, crop, base, Path(tmp))
         return
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -770,15 +742,8 @@ def main():
             print(f"Wrote {output}", file=sys.stderr)
 
 
-def make_thumbnails(args, layouts, crop, portrait, base, work):
-    if args.thumbnail_frames is not None:
-        end = args.end or probe_duration(args.input)
-        step = (end - args.start) / args.thumbnail_frames
-        times = [args.start + (i + 0.5) * step for i in range(args.thumbnail_frames)]
-        output = base.with_stem(base.stem + "-thumbnail-frames").with_suffix(".jpg")
-        write_thumbnail_frames(args.input, times, crop, args.blur, portrait, work, output)
-        print(f"Wrote {output}", file=sys.stderr)
-        return
+def make_thumbnails(args, layouts, crop, base, work):
+    time = args.start + args.thumbnail / FPS  # In the recording.
     for aspect in args.aspect:
         layout = layouts[aspect]
         output = base.with_stem(base.stem + "-thumbnail" + layout.suffix).with_suffix(".jpg")
@@ -799,7 +764,7 @@ def make_thumbnails(args, layouts, crop, portrait, base, work):
             build_corner_mask(vid_w, vid_h, radius, mask)
         ass = work / "title.ass"
         write_title_ass(args.title, args.arrow, layout, crop, ass)
-        render_thumbnail(args.input, args.thumbnail, crop, args.blur, layout,
+        render_thumbnail(args.input, time, crop, args.blur, layout,
                          bg, fg, mask, ass, output)
         print(f"Wrote {output}", file=sys.stderr)
 
