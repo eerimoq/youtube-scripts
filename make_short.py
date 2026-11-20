@@ -16,11 +16,12 @@ The Short is 1080x1920 (9:16) by default. --aspect 3:4 and --aspect 1:1 make
 1080x1440 and 1080x1080 Shorts instead, with less empty space around the wide
 recording. Several aspect ratios can be given at once.
 
---thumbnail FRAME writes shorts/<name>/<name>-thumbnail-<aspect>.jpg instead of
+--thumbnail FRAME writes shorts/<name>/<name>-thumbnail-9x16.jpg instead of
 the Short, from the given frame of the Short (e.g. found by stepping through it
-in mpv): the Short's layout without captions and with the title in big letters
-below the video (on top of the phone for portrait recordings). Words in the
-title wrapped in *asterisks* are green. --arrow points at something in it.
+in mpv): the 9:16 layout without captions and with the title in big letters
+below the video (on top of the phone for portrait recordings). Thumbnails are
+always 9:16, whatever --aspect is, as YouTube shows them like that. Words in
+the title wrapped in *asterisks* are green. --arrow points at something in it.
 
 Each Short gets its own directory, shorts/<name>/, holding all its videos and
 caption files. Captions come from whisper.cpp. The first run writes two files
@@ -96,8 +97,8 @@ class Layout:
     caption_y: int | None = None  # Top of the captions. None puts them below the video.
     caption_bottom: int | None = None  # Bottom of the captions, used instead of caption_y.
     header: bool = True  # False leaves out the logo, title and tagline.
-    thumbnail_title_size: int = 0  # Font size of the big title on thumbnails.
-    thumbnail_gap: int = 0  # Space above and below the video on thumbnails.
+    thumbnail_title_size: int = 0  # Font size of the big title on 9:16 thumbnails.
+    thumbnail_gap: int = 0  # Space above and below the video on 9:16 thumbnails.
 
 
 LAYOUTS = {
@@ -109,13 +110,11 @@ LAYOUTS = {
     "3:4": Layout(height=1440, suffix="-3x4", logo_h=155, logo_x=None, logo_y=45,
                   text_x=None, brand_size=78, brand_y=235, title_size=50, title_y=330,
                   vid_y=445, caption_gap=90, caption_size=84, tagline_size=36,
-                  tagline_y=1340, bg_logo_scale=0.85, thumbnail_title_size=110,
-                  thumbnail_gap=115),
+                  tagline_y=1340, bg_logo_scale=0.85),
     "1:1": Layout(height=1080, suffix="-1x1", logo_h=150, logo_x=60, logo_y=25,
                   text_x=235, brand_size=80, brand_y=30, title_size=48, title_y=125,
                   vid_y=200, caption_gap=35, caption_size=72, tagline_size=32,
-                  tagline_y=1010, bg_logo_scale=0.7, thumbnail_title_size=88,
-                  thumbnail_gap=60),
+                  tagline_y=1010, bg_logo_scale=0.7),
 }
 
 # Layouts for portrait recordings, which are too tall to fill the width.
@@ -693,8 +692,10 @@ def main():
     for aspect in args.aspect:
         if aspect not in layouts:
             parser.error(f"--aspect {aspect} is not supported for portrait recordings")
-        if (layouts[aspect].title_size or args.thumbnail is not None) and not args.title:
+        if layouts[aspect].title_size and not args.title:
             parser.error("--title is required")
+    if args.thumbnail is not None and not args.title:
+        parser.error("--title is required")
     side_crop = args.side_crop
     if side_crop is None:
         side_crop = 0 if portrait else detect_right_bar(args.input, src_w)
@@ -755,60 +756,94 @@ def content_rows(inputs, vf, is_content):
     return rows[0], rows[-1]
 
 
-def space_thumbnail(title, layout, crop, fg, work):
-    """Put the video and the title thumbnail_gap below the header and the video
-    respectively. Half of the remaining space moves the header down, the other
-    half is left between the title and the tagline. Returns how far to move the
-    header down, the layout with the new video position and the title's y."""
-    _, vid_y, _, vid_h = video_rect(crop[2], crop[3], layout)
-    ass = work / "measure.ass"
-    write_title_ass(title, [], layout, crop, ass)
-    title_top, title_bottom = content_rows(
-        ["-f", "lavfi", "-i", f"color=gray:s={W}x{layout.height}"], f"ass='{ass}'",
-        lambda v: abs(v - 128) > 32)
+THUMBNAIL_TOP = 90  # Space above the logo on thumbnails, before spreading spare space.
+THUMBNAIL_MAX_TITLE_SCALE = 1.5
+THUMBNAIL_MAX_HEADER_SCALE = 1.3
+
+
+def fit_thumbnail(args, layout, crop, fg, work):
+    """Lay out a landscape thumbnail from top to bottom: header, video, title
+    and tagline, THUMBNAIL_TOP and thumbnail_gap apart. Spare height first makes
+    the title bigger (without more lines), then the header, and what is left is
+    spread evenly over the top and the gaps (as is missing height). Writes the
+    foreground to fg and returns the layout and the title's y position."""
+    _, _, _, vid_h = video_rect(crop[2], crop[3], layout)
     ink = lambda v: v > 32
-    header_bottom = content_rows(["-i", str(fg)], f"alphaextract,crop=iw:{vid_y}:0:0", ink)[1]
-    below = vid_y + vid_h
-    tagline_top = below + content_rows(["-i", str(fg)], f"alphaextract,crop=iw:ih-{below}:0:{below}",
-                                       ink)[0]
+
+    def measure_title(size):
+        ass = work / "measure.ass"
+        write_title_ass(args.title, [], replace(layout, thumbnail_title_size=size), crop, ass)
+        return content_rows(["-f", "lavfi", "-i", f"color=gray:s={W}x{layout.height}"],
+                            f"ass='{ass}'", lambda v: abs(v - 128) > 32)
+
+    def header_layout(scale, dy=0):
+        return replace(layout, title_size=0, logo_y=layout.logo_y + dy,
+                       logo_h=round(layout.logo_h * scale),
+                       brand_size=round(layout.brand_size * scale),
+                       brand_y=layout.logo_y + dy + round((layout.brand_y - layout.logo_y) * scale))
+
+    def measure_header(scale):
+        build_foreground(args.logos, "", header_layout(scale), work, fg)
+        return content_rows(["-i", str(fg)], f"alphaextract,crop=iw:{layout.tagline_y}:0:0", ink)
+
+    header_top, header_bottom = measure_header(1)
+    tagline_top = layout.tagline_y + content_rows(
+        ["-i", str(fg)], f"alphaextract,crop=iw:ih-{layout.tagline_y}:0:{layout.tagline_y}", ink)[0]
     gap = layout.thumbnail_gap
-    spare = tagline_top - header_bottom - vid_h - (title_bottom - title_top) - 2 * gap
-    header_dy = max(round((spare - gap) / 2), 0)
-    vid_y = header_bottom + header_dy + gap
-    return header_dy, replace(layout, vid_y=vid_y), vid_y + vid_h + gap - title_top
+
+    def spare(header_h, title_h):
+        return (tagline_top - THUMBNAIL_TOP - header_h - vid_h - title_h - 3 * gap)
+
+    # The biggest title that still fits, without wrapping onto more lines.
+    base = layout.thumbnail_title_size
+    top, bottom = measure_title(base)
+    title_size, title_top, title_h = base, top, bottom - top
+    for size in range(round(base * THUMBNAIL_MAX_TITLE_SCALE), base, -10):
+        top, bottom = measure_title(size)
+        if ((bottom - top) / size <= 1.2 * title_h / base
+                and spare(header_bottom - header_top, bottom - top) >= 0):
+            title_size, title_top, title_h = size, top, bottom - top
+            break
+    # Then the biggest header that fits.
+    header_h = header_bottom - header_top
+    scale = min(THUMBNAIL_MAX_HEADER_SCALE, 1 + max(spare(header_h, title_h), 0) / header_h)
+    if scale > 1:
+        header_top, header_bottom = measure_header(scale)
+        header_h = header_bottom - header_top
+    # Spread the rest over the top and the three gaps.
+    extra = spare(header_h, title_h) / 4
+    top_y = THUMBNAIL_TOP + extra
+    gap += extra
+    build_foreground(args.logos, "", header_layout(scale, round(top_y - header_top)), work, fg)
+    vid_y = round(top_y + header_h + gap)
+    title_y = round(vid_y + vid_h + gap) - title_top
+    return replace(layout, vid_y=vid_y, thumbnail_title_size=title_size), title_y
 
 
 def make_thumbnails(args, layouts, crop, base, work):
+    """A 9:16 thumbnail, whatever aspect ratios the Short is made in."""
     time = args.start + args.thumbnail / FPS  # In the recording.
-    for aspect in args.aspect:
-        layout = layouts[aspect]
-        output = base.with_stem(base.stem + "-thumbnail" + layout.suffix).with_suffix(".jpg")
-        bg = work / "background.png"
-        build_background(args.logos, layout, bg)
-        # The title is drawn big below the video instead of in the header. The
-        # brand next to the logo (1:1) is centered on it instead.
-        header = replace(layout, title_size=0)
-        if layout.text_x is not None:
-            header.brand_y = layout.logo_y + round((layout.logo_h - layout.brand_size * 1.2) / 2)
-        fg = work / "foreground.png"
-        build_foreground(args.logos, "", header, work, fg)
-        mask = None
-        if layout.phone_h:
-            _, _, vid_w, vid_h = video_rect(crop[2], crop[3], layout)
-            mask = work / "mask.png"
-            radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
-            build_corner_mask(vid_w, vid_h, radius, mask)
-        title_y = 0
-        if layout.phone_h is None:
-            header_dy, layout, title_y = space_thumbnail(args.title, layout, crop, fg, work)
-            header = replace(header, logo_y=header.logo_y + header_dy,
-                             brand_y=header.brand_y + header_dy)
-            build_foreground(args.logos, "", header, work, fg)
-        ass = work / "title.ass"
-        write_title_ass(args.title, args.arrow, layout, crop, ass, title_y)
-        render_thumbnail(args.input, time, crop, args.blur, layout,
-                         bg, fg, mask, ass, output)
-        print(f"Wrote {output}", file=sys.stderr)
+    layout = layouts["9:16"]
+    output = base.with_stem(base.stem + "-thumbnail" + layout.suffix).with_suffix(".jpg")
+    bg = work / "background.png"
+    build_background(args.logos, layout, bg)
+    fg = work / "foreground.png"
+    if layout.phone_h:
+        build_foreground(args.logos, "", layout, work, fg)
+    mask = None
+    if layout.phone_h:
+        _, _, vid_w, vid_h = video_rect(crop[2], crop[3], layout)
+        mask = work / "mask.png"
+        radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
+        build_corner_mask(vid_w, vid_h, radius, mask)
+    title_y = 0
+    if layout.phone_h is None:
+        # The title is drawn big below the video instead of in the header.
+        layout, title_y = fit_thumbnail(args, layout, crop, fg, work)
+    ass = work / "title.ass"
+    write_title_ass(args.title, args.arrow, layout, crop, ass, title_y)
+    render_thumbnail(args.input, time, crop, args.blur, layout, bg, fg, mask, ass, output)
+    print(f"Wrote {output}", file=sys.stderr)
 
 
 if __name__ == "__main__":
