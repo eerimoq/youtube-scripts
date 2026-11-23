@@ -6,8 +6,8 @@ black unsafe-area bar on the right), scaled to fill the 1080 pixels wide Short
 and placed on a subtle Moblin themed background with a title at the top and
 word-highlighted captions below the video. A portrait recording (iPhone held
 upright) is instead shown on the screen of an iPhone, almost as tall as the
-Short, with the captions drawn on top of it (no logo, title or tagline). Only
-9:16 is supported for portrait.
+Short, with the captions drawn on top of it (no logo, title or tagline), or
+with --fill covering the whole Short. Only 9:16 is supported for portrait.
 
 Parts of the recording can be blurred with --blur, e.g. to hide secrets like
 webhook URLs.
@@ -97,6 +97,7 @@ class Layout:
     caption_y: int | None = None  # Top of the captions. None puts them below the video.
     caption_bottom: int | None = None  # Bottom of the captions, used instead of caption_y.
     header: bool = True  # False leaves out the logo, title and tagline.
+    fill: bool = False  # The video covers the whole Short.
     thumbnail_title_size: int = 0  # Font size of the big title on 9:16 thumbnails.
     thumbnail_gap: int = 0  # Space above and below the video on 9:16 thumbnails.
 
@@ -128,6 +129,12 @@ PORTRAIT_LAYOUTS = {
                    vid_y=90, caption_gap=0, caption_size=88, tagline_size=0,
                    tagline_y=0, bg_logo_scale=1.0, phone_h=1640, caption_bottom=1395,
                    header=False, thumbnail_title_size=120),
+}
+
+# Portrait layouts for --fill: the recording covers the whole Short, with only
+# captions on top of it, ending clear of YouTube's title and channel overlay.
+PORTRAIT_FILL_LAYOUTS = {
+    "9:16": replace(PORTRAIT_LAYOUTS["9:16"], vid_y=0, phone_h=None, fill=True),
 }
 
 # (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
@@ -486,6 +493,12 @@ def build_corner_mask(width, height, radius, path):
 
 def video_rect(crop_w, crop_h, layout):
     """Position and size (x, y, width, height) of the video in the Short."""
+    if layout.fill:
+        # Cover the Short, any overflow is cut off.
+        scale = max(W / crop_w, layout.height / crop_h)
+        w = math.ceil(crop_w * scale / 2) * 2
+        h = math.ceil(crop_h * scale / 2) * 2
+        return (W - w) // 2, (layout.height - h) // 2, w, h
     if layout.phone_h is None:
         return 0, layout.vid_y, W, round(W * crop_h / crop_w / 2) * 2
     # Cover the phone screen, any overflow is hidden by the frame.
@@ -526,8 +539,12 @@ def compose(start, crop, blurs, layout, mask):
         video = "vm"
     else:
         video = "v"
-    chains.append(f"[0:v][{video}]overlay={vid_x}:{vid_y}:shortest=1[bv]")
-    chains.append("[bv][2:v]overlay=0:0[fv]")
+    if layout.fill:
+        # No background, so that the Short never starts with it.
+        chains.append(f"[{video}]crop={W}:{layout.height}:{-vid_x}:{-vid_y}[bv]")
+    else:
+        chains.append(f"[0:v][{video}]overlay={vid_x}:{vid_y}:shortest=1[bv]")
+    chains.append("[bv][2:v]overlay=0:0:shortest=1[fv]")
     return chains
 
 
@@ -642,6 +659,9 @@ def main():
     parser.add_argument("input", type=Path, help="Landscape or portrait screen recording.")
     parser.add_argument("--title", help="Title shown below the Moblin logo. Not shown, "
                         "and not needed, for portrait recordings.")
+    parser.add_argument("--fill", action="store_true",
+                        help="Let a portrait recording fill the whole Short, with "
+                        "only captions on top, instead of showing it on an iPhone.")
     parser.add_argument("--aspect", nargs="+", choices=LAYOUTS, default=["9:16"],
                         help="Aspect ratios to make (default: 9:16).")
     parser.add_argument("-o", "--output", type=Path,
@@ -688,7 +708,12 @@ def main():
 
     src_w, src_h = probe_size(args.input)
     portrait = src_h > src_w
-    layouts = PORTRAIT_LAYOUTS if portrait else LAYOUTS
+    if args.fill and not portrait:
+        parser.error("--fill is only for portrait recordings")
+    if portrait:
+        layouts = PORTRAIT_FILL_LAYOUTS if args.fill else PORTRAIT_LAYOUTS
+    else:
+        layouts = LAYOUTS
     for aspect in args.aspect:
         if aspect not in layouts:
             parser.error(f"--aspect {aspect} is not supported for portrait recordings")
@@ -837,7 +862,7 @@ def make_thumbnails(args, layouts, crop, base, work):
         radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
         build_corner_mask(vid_w, vid_h, radius, mask)
     title_y = 0
-    if layout.phone_h is None:
+    if layout.phone_h is None and not layout.fill:
         # The title is drawn big below the video instead of in the header.
         layout, title_y = fit_thumbnail(args, layout, crop, fg, work)
     ass = work / "title.ass"
