@@ -340,10 +340,39 @@ def load_captions(words, captions_path):
     return groups
 
 
+def caption_groups(src, start, end, model, words_path, captions_path, retranscribe, work):
+    """Caption groups of src cut from start to end, transcribing it first if
+    there are no word timestamps yet, and writing captions_path if missing."""
+    if retranscribe or not words_path.exists():
+        transcribe(src, start, end, model, words_path, work)
+        if captions_path.exists():
+            captions_path.unlink()
+    words = json.loads(words_path.read_text())
+    duration = (end or probe_duration(src)) - start
+    words = fit_words(words, duration)
+    if not captions_path.exists():
+        captions_path.write_text("\n".join(auto_phrases(words)) + "\n")
+        print(f"Wrote {captions_path}, edit it to fix captions.", file=sys.stderr)
+    return load_captions(words, captions_path)
+
+
 def ass_time(t):
     h, rem = divmod(max(t, 0), 3600)
     m, s = divmod(rem, 60)
     return f"{int(h)}:{int(m):02d}:{s:05.2f}"
+
+
+def group_end(groups, gi):
+    """When caption group gi stops being shown."""
+    group = groups[gi]
+    next_start = groups[gi + 1][0][0] if gi + 1 < len(groups) else None
+    # Whisper sometimes stretches the last word over a following silence.
+    end = min(group[-1][1], group[-1][0] + 1.5) + 0.4
+    if next_start is not None and next_start - group[-1][1] < 0.8:
+        end = next_start
+    if next_start is not None:
+        end = min(end, next_start)
+    return end
 
 
 def write_ass(groups, layout, caption_y, path):
@@ -368,18 +397,11 @@ Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
 """
     events = []
     for gi, group in enumerate(groups):
-        next_start = groups[gi + 1][0][0] if gi + 1 < len(groups) else None
-        # Whisper sometimes stretches the last word over a following silence.
-        group_end = min(group[-1][1], group[-1][0] + 1.5) + 0.4
-        if next_start is not None and next_start - group[-1][1] < 0.8:
-            group_end = next_start
-        if next_start is not None:
-            group_end = min(group_end, next_start)
         # One event per word, with the spoken word highlighted.
         for wi, (start, _, _) in enumerate(group):
             if wi == 0:
                 start = group[0][0]
-            end = group[wi + 1][0] if wi + 1 < len(group) else group_end
+            end = group[wi + 1][0] if wi + 1 < len(group) else group_end(groups, gi)
             text = " ".join(
                 f"{{\\c{GREEN_ASS}}}{t}{{\\c&HFFFFFF&}}" if wj == wi else t
                 for wj, (_, _, t) in enumerate(group))
@@ -735,17 +757,8 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
-        if args.retranscribe or not words_path.exists():
-            transcribe(args.input, args.start, args.end, args.model, words_path, work)
-            if captions_path.exists():
-                captions_path.unlink()
-        words = json.loads(words_path.read_text())
-        duration = (args.end or probe_duration(args.input)) - args.start
-        words = fit_words(words, duration)
-        if not captions_path.exists():
-            captions_path.write_text("\n".join(auto_phrases(words)) + "\n")
-            print(f"Wrote {captions_path}, edit it to fix captions.", file=sys.stderr)
-        groups = load_captions(words, captions_path)
+        groups = caption_groups(args.input, args.start, args.end, args.model, words_path,
+                                captions_path, args.retranscribe, work)
 
         for aspect in args.aspect:
             layout = layouts[aspect]
