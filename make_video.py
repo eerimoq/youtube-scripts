@@ -25,6 +25,11 @@ Captions are not drawn in the video. They are written to videos/<name>/<name>.sr
 for uploading to YouTube as closed captions, from the same words.json and
 captions.txt files as the Shorts use (see make_short.py).
 
+--thumbnail FRAME writes videos/<name>/<name>-thumbnail.jpg instead of the
+video: the given frame of the video (as shown by mpv) on the right, and --title
+in big letters on the left, as big as fits. \\N breaks a line and *words* are
+green. --arrow points at something in the recording.
+
 Requires ffmpeg (with libass and fontconfig) and whisper-cli on PATH.
 
 Example:
@@ -39,7 +44,7 @@ import tempfile
 from pathlib import Path
 
 import make_short
-from make_short import FONT, GREEN_ASS, REPO, ass_time, run
+from make_short import ARROW_ASS, FONT, GREEN_ASS, REPO, ass_time, run
 
 W, H = 1920, 1080
 FPS = 30
@@ -55,6 +60,9 @@ ITEM_GAP = 30  # Between items.
 WHITE_ASS = "&H00FFFFFF&"
 DIM_ALPHA = "&H99&"  # Steps not started yet.
 CHECK = "✓"
+THUMBNAIL_MARGIN = 70  # Around the thumbnail's title.
+THUMBNAIL_TITLE_TOP = 150  # Below the logo.
+THUMBNAIL_VIDEO_W = 1100  # The widest the thumbnail's frame gets.
 
 
 def ass_header():
@@ -75,6 +83,8 @@ Style: Note,{FONT} Demi Bold,{NOTE_SIZE},{WHITE_ASS},{WHITE_ASS},&H00000000,&H80
 Style: Brand,{FONT} Bold,{BRAND_SIZE},{WHITE_ASS},{WHITE_ASS},&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,0,3,4,0,0,0,1
 Style: Heading,{FONT} Heavy,{HEADING_SIZE},{WHITE_ASS},{WHITE_ASS},&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,0,2,7,0,0,0,1
 Style: Item,{FONT} Demi Bold,{ITEM_SIZE},{WHITE_ASS},{WHITE_ASS},&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,0,2,7,0,0,0,1
+Style: Title,{FONT} Heavy,100,{WHITE_ASS},{WHITE_ASS},&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,9,5,4,0,0,0,1
+Style: Arrow,{FONT},20,{ARROW_ASS},{ARROW_ASS},&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,7,5,7,0,0,0,1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
@@ -87,8 +97,9 @@ def event(start, end, style, left, right, top, text):
             f"{left},{W - right},{top},,{text}\n")
 
 
-def ink_rows(events, work):
-    """First and last row with any drawn pixel when rendering the events."""
+def ink_box(events, work):
+    """First and last column and row (left, top, right, bottom) with any drawn
+    pixel when rendering the events."""
     ass = work / "measure.ass"
     ass.write_text(ass_header() + "".join(events))
     raw = subprocess.run(
@@ -96,7 +107,14 @@ def ink_rows(events, work):
          "-vf", f"ass='{ass}',format=gray", "-frames:v", "1", "-f", "rawvideo", "-"],
         check=True, capture_output=True).stdout
     rows = [y for y in range(H) if max(raw[y * W:(y + 1) * W]) > 40]
-    return rows[0], rows[-1]
+    columns = [x for x in range(W) if max(raw[x::W]) > 40]
+    return columns[0], rows[0], columns[-1], rows[-1]
+
+
+def ink_rows(events, work):
+    """First and last row with any drawn pixel when rendering the events."""
+    _, top, _, bottom = ink_box(events, work)
+    return top, bottom
 
 
 class Measure:
@@ -192,14 +210,65 @@ def write_panels_ass(content, vid_x, vid_w, logo_w, face_y, start, duration, wor
         # wrapped.
         events.append(f"Dialogue: 0,{ass_time(0)},{ass_time(duration + 1)},Note,,"
                       f"{LOGO_X},0,{LOGO_Y},,{{\\q2\\alpha{DIM_ALPHA}}}↓ {content['note']}\n")
-    # The name's ink vertically centered on the logo's face.
+    events.append(brand_event(logo_w, face_y, duration, work))
+    path.write_text(ass_header() + "".join(events))
+
+
+def brand_event(logo_w, face_y, duration, work):
+    """The name next to the logo, its ink vertically centered on the logo's face."""
     def brand(y):
         pos = f"{{\\pos({LOGO_X + logo_w + 16},{y})}}"
         return event(0, duration + 1, "Brand", 0, W, 0, pos + "Moblin")
 
     top, bottom = ink_rows([brand(H // 2)], work)
-    events.append(brand(round(H // 2 + face_y - (top + bottom) / 2)))
+    return brand(round(H // 2 + face_y - (top + bottom) / 2))
+
+
+def write_thumbnail_ass(title, arrows, crop, vid_x, vid_y, vid_w, logo_w, face_y, work,
+                        path):
+    """The title left of the video, as big as fits, and the arrows on top of
+    everything."""
+    text = make_short.title_text(title)
+    left, right = THUMBNAIL_MARGIN, vid_x - THUMBNAIL_MARGIN
+    top, bottom = THUMBNAIL_TITLE_TOP, H - THUMBNAIL_MARGIN
+    center = (top + bottom) // 2
+
+    def title_event(size, y=center):
+        return event(0, 10, "Title", 0, W, 0, f"{{\\q2\\pos({left},{y})\\fs{size}}}{text}")
+
+    def fits(size):
+        box = ink_box([title_event(size)], work)
+        return box[2] <= right and box[3] - box[1] <= bottom - top
+
+    low, high = 40, 500  # The biggest size that fits is in [low, high).
+    while high - low > 1:
+        middle = (low + high) // 2
+        low, high = (middle, high) if fits(middle) else (low, middle)
+    # The ink, not the line boxes, vertically centered.
+    _, ink_top, _, ink_bottom = ink_box([title_event(low)], work)
+    events = [title_event(low, round(2 * center - (ink_top + ink_bottom) / 2)),
+              brand_event(logo_w, face_y, 10, work)]
+    scale = vid_w / crop[0]
+    for arrow in arrows:
+        drawing = make_short.arrow_path(
+            vid_x + arrow.x1 * scale, vid_y + (arrow.y1 - crop[2]) * scale,
+            vid_x + arrow.x2 * scale, vid_y + (arrow.y2 - crop[2]) * scale, arrow.size)
+        events.append(f"Dialogue: 1,{ass_time(0)},{ass_time(10)},Arrow,,0,0,0,,"
+                      f"{{\\pos(0,0)\\p1}}{drawing}{{\\p0}}\n")
     path.write_text(ass_header() + "".join(events))
+
+
+def render_thumbnail(src, time, crop, vid_x, vid_y, vid_w, vid_h, bg, ass, output):
+    """The recording's frame at time seconds on the background, with the title."""
+    # A still image, as the video's first frame may come after the background's.
+    frame = ass.with_name("frame.png")
+    run(["ffmpeg", "-v", "error", "-y", "-ss", str(time), "-i", str(src),
+         "-frames:v", "1", str(frame)])
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(bg), "-i", str(frame),
+         "-filter_complex",
+         f"[1:v]crop={crop[0]}:{crop[1]}:0:{crop[2]},scale={vid_w}:{vid_h}:flags=lanczos,"
+         f"setsar=1[v];[0:v][v]overlay={vid_x}:{vid_y},ass='{ass}'[out]",
+         "-map", "[out]", "-frames:v", "1", "-q:v", "2", str(output)])
 
 
 def logo_face(logo):
@@ -281,7 +350,19 @@ def main():
                         help=f"whisper.cpp model (default: {make_short.DEFAULT_MODEL}).")
     parser.add_argument("--retranscribe", action="store_true",
                         help="Run whisper again, e.g. after changing --start or --end.")
+    parser.add_argument("--thumbnail", type=int, metavar="FRAME",
+                        help="Instead of the video, write a thumbnail with the given frame "
+                             "of the video (starting at 0, as shown by mpv). Needs --title.")
+    parser.add_argument("--title", help="Thumbnail only: the big title. \\N breaks a line "
+                                        "and *words* are green.")
+    parser.add_argument("--arrow", type=make_short.parse_arrow, action="append", default=[],
+                        metavar="X1:Y1:X2:Y2[:SIZE]",
+                        help="Thumbnail only: draw an arrow from X1:Y1 to X2:Y2 (recording "
+                             "pixels, before cropping). SIZE scales its thickness "
+                             "(default 1). Can be given several times.")
     args = parser.parse_args()
+    if args.thumbnail is not None and not args.title:
+        parser.error("--thumbnail needs --title")
 
     name = args.input.stem
     base = REPO / "videos" / name / f"{name}.mp4"
@@ -295,7 +376,7 @@ def main():
     if src_h <= src_w:
         parser.error("only portrait recordings are supported")
     crop_h = src_h - args.top_crop - args.bottom_crop
-    if crop_h <= src_w:
+    if crop_h <= src_w and args.thumbnail is None:
         parser.error("the cropped recording must still be portrait")
     crop = (src_w, crop_h, args.top_crop)  # Width, height and top.
     vid_w = round(H * src_w / crop_h / 2) * 2
@@ -304,6 +385,24 @@ def main():
 
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        logo = args.logos / "default/logo-default.png"
+        logo_w, face_y = logo_face(logo)
+        bg = work / "background.png"
+        build_background(logo, bg)
+        if args.thumbnail is not None:
+            # The frame on the right, the title on the left. Full height, or vertically
+            # centered when that would make it too wide.
+            vid_w = min(vid_w, THUMBNAIL_VIDEO_W)
+            vid_h = min(round(vid_w * crop_h / src_w), H)
+            vid_x, vid_y = W - vid_w, (H - vid_h) // 2
+            ass = work / "thumbnail.ass"
+            write_thumbnail_ass(args.title, args.arrow, crop, vid_x, vid_y, vid_w, logo_w,
+                                face_y, work, ass)
+            output = base.with_name(f"{name}-thumbnail.jpg")
+            render_thumbnail(args.input, args.start + args.thumbnail / FPS, crop, vid_x,
+                             vid_y, vid_w, vid_h, bg, ass, output)
+            print(f"Wrote {output}", file=sys.stderr)
+            return
         groups = make_short.caption_groups(
             args.input, args.start, args.end, args.model, base.with_suffix(".words.json"),
             base.with_suffix(".captions.txt"), args.retranscribe, work)
@@ -311,12 +410,8 @@ def main():
         write_srt(groups, srt)
         print(f"Wrote {srt}", file=sys.stderr)
         ass = work / "panels.ass"
-        logo = args.logos / "default/logo-default.png"
-        logo_w, face_y = logo_face(logo)
         write_panels_ass(content, vid_x, vid_w, logo_w, face_y, args.start, duration, work,
                          ass)
-        bg = work / "background.png"
-        build_background(logo, bg)
         render(args.input, args.start, args.end, crop, vid_x, vid_w, bg, ass, base)
         print(f"Wrote {base}", file=sys.stderr)
 

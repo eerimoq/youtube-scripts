@@ -604,14 +604,9 @@ def parse_arrow(value):
         raise argparse.ArgumentTypeError(f"expected X1:Y1:X2:Y2[:SIZE], got {value!r}")
 
 
-def arrow_drawing(arrow, crop, layout, shaft=28, head_w=88, head_l=76):
-    """ASS drawing commands of the arrow in Short pixels."""
-    shaft, head_w, head_l = (v * arrow.size for v in (shaft, head_w, head_l))
-    crop_x, crop_y, crop_w, _ = crop
-    vid_x, vid_y, vid_w, _ = video_rect(crop[2], crop[3], layout)
-    scale = vid_w / crop_w
-    x1, y1, x2, y2 = (vid_x + (arrow.x1 - crop_x) * scale, vid_y + (arrow.y1 - crop_y) * scale,
-                      vid_x + (arrow.x2 - crop_x) * scale, vid_y + (arrow.y2 - crop_y) * scale)
+def arrow_path(x1, y1, x2, y2, size=1.0, shaft=28, head_w=88, head_l=76):
+    """ASS drawing commands of an arrow from the tail to the tip, in output pixels."""
+    shaft, head_w, head_l = (v * size for v in (shaft, head_w, head_l))
     length = math.hypot(x2 - x1, y2 - y1)
     ux, uy = (x2 - x1) / length, (y2 - y1) / length
     # Pointing right from (0, 0), then rotated and moved to the tail.
@@ -621,6 +616,25 @@ def arrow_drawing(arrow, crop, layout, shaft=28, head_w=88, head_l=76):
     points = [(round(x1 + px * ux - py * uy), round(y1 + px * uy + py * ux))
               for px, py in points]
     return "m " + " l ".join(f"{px} {py}" for px, py in points)
+
+
+def arrow_drawing(arrow, crop, layout):
+    """ASS drawing commands of the arrow in Short pixels."""
+    crop_x, crop_y, crop_w, _ = crop
+    vid_x, vid_y, vid_w, _ = video_rect(crop[2], crop[3], layout)
+    scale = vid_w / crop_w
+    return arrow_path(vid_x + (arrow.x1 - crop_x) * scale, vid_y + (arrow.y1 - crop_y) * scale,
+                      vid_x + (arrow.x2 - crop_x) * scale, vid_y + (arrow.y2 - crop_y) * scale,
+                      arrow.size)
+
+
+def title_text(title):
+    """The title as ASS text, with *words* green."""
+    parts = title.split("*")
+    if len(parts) % 2 == 0:
+        sys.exit(f"Unbalanced * in title {title!r}")
+    return "".join(f"{{\\c{GREEN_ASS}}}{p}{{\\c&HFFFFFF&}}" if i % 2 else p
+                   for i, p in enumerate(parts))
 
 
 def write_title_ass(title, arrows, layout, crop, path, title_y=0):
@@ -633,11 +647,7 @@ def write_title_ass(title, arrows, layout, crop, path, title_y=0):
     else:
         alignment, margin = 2, layout.height - layout.caption_bottom
         pos = ""
-    parts = title.split("*")
-    if len(parts) % 2 == 0:
-        sys.exit(f"Unbalanced * in title {title!r}")
-    text = "".join(f"{{\\c{GREEN_ASS}}}{p}{{\\c&HFFFFFF&}}" if i % 2 else p
-                   for i, p in enumerate(parts))
+    text = title_text(title)
     path.write_text(f"""[Script Info]
 ScriptType: v4.00+
 PlayResX: {W}
