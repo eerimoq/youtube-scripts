@@ -157,6 +157,11 @@ BACKGROUND_LOGO_SATURATION = 0.6
 # Diagonal gradient from the top left to the bottom right corner (RGB).
 BACKGROUND_COLORS = ((0x0f, 0x18, 0x12), (0x17, 0x11, 0x20))
 
+# Levels the audio, so quiet parts are as loud as the rest, and normalizes it
+# to YouTube's -14 LUFS. loudnorm outputs 192 kHz, hence -ar.
+AUDIO_ARGS = ["-af", "loudnorm=I=-14:TP=-1.5:LRA=5", "-ar", "48000",
+              "-c:a", "aac", "-b:a", "192k"]
+
 
 def run(cmd, **kwargs):
     print("+", " ".join(map(str, cmd)), file=sys.stderr)
@@ -587,7 +592,7 @@ def render(src, start, end, crop, blurs, layout, bg, fg, mask, ass, output):
          "-filter_complex", ";".join(chains), "-map", "[out]", "-map", "1:a",
          "-r", str(FPS), "-c:v", "libx264", "-preset", "slow", "-crf", "18",
          "-profile:v", "high", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
+         *AUDIO_ARGS, "-movflags", "+faststart", "-shortest",
          str(output)])
 
 

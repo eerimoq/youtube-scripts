@@ -329,7 +329,7 @@ def render(src, start, end, crop, vid_x, vid_w, bg, ass, output):
          "-map", "[out]", "-map", "1:a",
          "-r", str(FPS), "-c:v", "libx264", "-preset", "slow", "-crf", "18",
          "-profile:v", "high", "-pix_fmt", "yuv420p",
-         "-c:a", "aac", "-b:a", "192k", "-movflags", "+faststart", "-shortest",
+         *make_short.AUDIO_ARGS, "-movflags", "+faststart", "-shortest",
          str(output)])
 
 
