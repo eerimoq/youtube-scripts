@@ -138,6 +138,7 @@ PORTRAIT_FILL_LAYOUTS = {
                     thumbnail_title_size=200),
 }
 THUMBNAIL_FILL_TITLE_BOTTOM = 1640  # The big title ends lower than the captions.
+THUMBNAIL_FILL_LOGO = (40, 35, 110)  # Left, top and height of the Moblin logo.
 
 # (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
 # to the other aspect ratios.
@@ -452,7 +453,7 @@ def build_background(logos, layout, path):
 
 def build_foreground(logos, title, layout, work, path):
     """Transparent image with the phone frame, header and tagline, drawn on top of
-    the video. The title and tagline are left out when their size is 0."""
+    the video. The brand, title and tagline are left out when their size is 0."""
     H = layout.height
     if layout.phone_h:
         # The frame padded to the Short is the canvas, as overlaying onto a
@@ -479,9 +480,11 @@ def build_foreground(logos, title, layout, work, path):
     for name, value in [("brand", "Moblin"), ("title", title), ("tagline", TAGLINE)]:
         texts[name] = work / f"{name}.txt"
         texts[name].write_text(value)
-    draws = [f"drawtext=font='{FONT}\\:style=Bold':fontcolor=white:"
-             f"fontsize={layout.brand_size}:textfile='{texts['brand']}':"
-             f"x={text_x}:y={layout.brand_y}:shadowcolor=black@0.6:shadowx=3:shadowy=3"]
+    draws = []
+    if layout.brand_size:
+        draws.append(f"drawtext=font='{FONT}\\:style=Bold':fontcolor=white:"
+                     f"fontsize={layout.brand_size}:textfile='{texts['brand']}':"
+                     f"x={text_x}:y={layout.brand_y}:shadowcolor=black@0.6:shadowx=3:shadowy=3")
     if layout.title_size:
         draws.append(f"drawtext=font='{FONT}\\:style=Demi Bold':fontcolor={GREEN}:"
                      f"fontsize={layout.title_size}:textfile='{texts['title']}':"
@@ -491,7 +494,7 @@ def build_foreground(logos, title, layout, work, path):
                      f"fontsize={layout.tagline_size}:textfile='{texts['tagline']}':"
                      f"x=(w-text_w)/2:y={layout.tagline_y}:"
                      f"shadowcolor=black@0.6:shadowx=2:shadowy=2")
-    chains.append(f"[hdr]{','.join(draws)}[out]")
+    chains.append(f"[hdr]{','.join(draws) or 'null'}[out]")
     run(["ffmpeg", "-v", "error", "-y", *inputs, "-filter_complex", ";".join(chains),
          "-map", "[out]", "-frames:v", "1", str(path)])
 
@@ -730,6 +733,12 @@ def main():
                         help="Thumbnail only: draw an arrow from X1:Y1 to X2:Y2 (recording "
                         "pixels, before cropping), e.g. at the buttons the Short is about. "
                         "SIZE scales its thickness (default: 1). Can be given several times.")
+    parser.add_argument("--title-size", type=int, metavar="SIZE",
+                        help="Thumbnail only: font size of the big title of a portrait "
+                        "recording (default: 200 with --fill, otherwise 120).")
+    parser.add_argument("--title-bottom", type=int, metavar="Y",
+                        help="Thumbnail only: where the big title of a --fill recording "
+                        f"ends, in Short pixels (default: {THUMBNAIL_FILL_TITLE_BOTTOM}).")
     args = parser.parse_args()
     if args.output and len(args.aspect) > 1:
         parser.error("--output can only be used with a single --aspect")
@@ -878,7 +887,12 @@ def make_thumbnails(args, layouts, crop, base, work):
     bg = work / "background.png"
     build_background(args.logos, layout, bg)
     fg = work / "foreground.png"
-    if layout.phone_h or layout.fill:
+    if layout.fill:
+        # Only the Moblin logo, in the top left corner on top of the recording.
+        logo_x, logo_y, logo_h = THUMBNAIL_FILL_LOGO
+        build_foreground(args.logos, "", replace(
+            layout, header=True, logo_x=logo_x, logo_y=logo_y, logo_h=logo_h), work, fg)
+    elif layout.phone_h:
         build_foreground(args.logos, "", layout, work, fg)
     mask = None
     if layout.phone_h:
@@ -888,7 +902,9 @@ def make_thumbnails(args, layouts, crop, base, work):
         build_corner_mask(vid_w, vid_h, radius, mask)
     title_y = 0
     if layout.fill:
-        layout = replace(layout, caption_bottom=THUMBNAIL_FILL_TITLE_BOTTOM)
+        layout = replace(layout, caption_bottom=args.title_bottom or THUMBNAIL_FILL_TITLE_BOTTOM)
+    if args.title_size and (layout.phone_h or layout.fill):
+        layout = replace(layout, thumbnail_title_size=args.title_size)
     if layout.phone_h is None and not layout.fill:
         # The title is drawn big below the video instead of in the header.
         layout, title_y = fit_thumbnail(args, layout, crop, fg, work)
