@@ -134,8 +134,10 @@ PORTRAIT_LAYOUTS = {
 # Portrait layouts for --fill: the recording covers the whole Short, with only
 # captions on top of it, ending clear of YouTube's title and channel overlay.
 PORTRAIT_FILL_LAYOUTS = {
-    "9:16": replace(PORTRAIT_LAYOUTS["9:16"], vid_y=0, phone_h=None, fill=True),
+    "9:16": replace(PORTRAIT_LAYOUTS["9:16"], vid_y=0, phone_h=None, fill=True,
+                    thumbnail_title_size=200),
 }
+THUMBNAIL_FILL_TITLE_BOTTOM = 1640  # The big title ends lower than the captions.
 
 # (logo, width, x, y, angle in degrees, opacity) on a 1080x1920 Short. Scaled
 # to the other aspect ratios.
@@ -876,7 +878,7 @@ def make_thumbnails(args, layouts, crop, base, work):
     bg = work / "background.png"
     build_background(args.logos, layout, bg)
     fg = work / "foreground.png"
-    if layout.phone_h:
+    if layout.phone_h or layout.fill:
         build_foreground(args.logos, "", layout, work, fg)
     mask = None
     if layout.phone_h:
@@ -885,6 +887,8 @@ def make_thumbnails(args, layouts, crop, base, work):
         radius = PHONE_SCREEN_RADIUS * layout.phone_h / PHONE_FRAME_SIZE[1]
         build_corner_mask(vid_w, vid_h, radius, mask)
     title_y = 0
+    if layout.fill:
+        layout = replace(layout, caption_bottom=THUMBNAIL_FILL_TITLE_BOTTOM)
     if layout.phone_h is None and not layout.fill:
         # The title is drawn big below the video instead of in the header.
         layout, title_y = fit_thumbnail(args, layout, crop, fg, work)
