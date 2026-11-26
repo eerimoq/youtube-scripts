@@ -744,7 +744,20 @@ def main():
     parser.add_argument("--title-bottom", type=int, metavar="Y",
                         help="Thumbnail only: where the big title of a --fill recording "
                         f"ends, in Short pixels (default: {THUMBNAIL_FILL_TITLE_BOTTOM}).")
+    parser.add_argument("--top-image", type=Path, metavar="IMAGE",
+                        help="Thumbnail only, with --fill: a photo covering the top half. "
+                        "The frame is only in the bottom half.")
+    parser.add_argument("--top-image-y", type=int, metavar="Y",
+                        help="Row of the photo, scaled to the thumbnail's width, at the "
+                        "top of the thumbnail (default: vertically centered).")
+    parser.add_argument("--frame-y", type=int, metavar="Y",
+                        help="With --top-image: row of the recording at the top of the "
+                        "bottom half (default: vertically centered).")
     args = parser.parse_args()
+    if args.top_image and not (args.fill and args.thumbnail is not None):
+        parser.error("--top-image is only for --fill thumbnails")
+    if args.top_image and args.blur:
+        parser.error("--blur is not supported with --top-image")
     if args.output and len(args.aspect) > 1:
         parser.error("--output can only be used with a single --aspect")
 
@@ -884,6 +897,33 @@ def fit_thumbnail(args, layout, crop, fg, work):
     return replace(layout, vid_y=vid_y, thumbnail_title_size=title_size), title_y
 
 
+def build_top_image_frame(args, time, crop, layout, path):
+    """A still as big as the thumbnail: the photo covering the top half and the
+    recording at time seconds the bottom half. Returns the crop mapping
+    recording pixels to it, for the arrows."""
+    crop_x, _, crop_w, _ = crop
+    src_h = probe_size(args.input)[1]
+    half = layout.height // 2
+    scale = W / crop_w
+    photo = path.with_name("photo.png")
+    if sys.platform == "darwin":
+        # ffmpeg can't read the iPhone's HEIC photos.
+        run(["sips", "-s", "format", "png", str(args.top_image), "--out", str(photo)],
+            stdout=subprocess.DEVNULL)
+    else:
+        photo = args.top_image
+    photo_y = "(ih-oh)/2" if args.top_image_y is None else args.top_image_y
+    frame_y = (src_h - half / scale) / 2 if args.frame_y is None else args.frame_y
+    run(["ffmpeg", "-v", "error", "-y", "-i", str(photo), "-ss", str(time), "-i", str(args.input),
+         "-filter_complex",
+         f"[0:v]scale={W}:-2:flags=lanczos,crop={W}:{half}:0:{photo_y},setsar=1[top];"
+         f"[1:v]crop={crop_w}:{half / scale}:{crop_x}:{frame_y},"
+         f"scale={W}:{half}:flags=lanczos,setsar=1[bottom];"
+         "[top][bottom]vstack[out]",
+         "-map", "[out]", "-frames:v", "1", str(path)])
+    return (crop_x, frame_y - half / scale, crop_w, layout.height / scale)
+
+
 def make_thumbnails(args, layouts, crop, base, work):
     """A 9:16 thumbnail, whatever aspect ratios the Short is made in."""
     time = args.start + args.thumbnail / FPS  # In the recording.
@@ -914,8 +954,14 @@ def make_thumbnails(args, layouts, crop, base, work):
         # The title is drawn big below the video instead of in the header.
         layout, title_y = fit_thumbnail(args, layout, crop, fg, work)
     ass = work / "title.ass"
+    src = args.input
+    if args.top_image:
+        src, time = work / "top-image-frame.png", 0
+        crop = build_top_image_frame(args, args.start + args.thumbnail / FPS, crop, layout, src)
     write_title_ass(args.title, args.arrow, layout, crop, ass, title_y)
-    render_thumbnail(args.input, time, crop, args.blur, layout, bg, fg, mask, ass, output)
+    if args.top_image:
+        crop = (0, 0, W, layout.height)  # The still is used as is.
+    render_thumbnail(src, time, crop, args.blur, layout, bg, fg, mask, ass, output)
     print(f"Wrote {output}", file=sys.stderr)
 
 
