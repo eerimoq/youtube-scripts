@@ -6,6 +6,11 @@ commits, contributors, files, lines of Swift and files by type. The 16:9 video
 is written to videos/gource/gource.mp4 and the 9:16 one to
 shorts/gource/gource-9x16.mp4, both in parallel. The audio is
 assets/gource-music.webm.
+
+--thumbnail FRAME writes videos/gource/gource-thumbnail.jpg and
+shorts/gource/gource-thumbnail-9x16.jpg instead: the given frame of the
+rendered video (starting at 0, as shown by mpv) with --title in big letters in the
+middle of the video (landscape) or the tree (portrait).
 """
 
 import argparse
@@ -21,12 +26,18 @@ from PIL import Image
 from PIL import ImageDraw
 from PIL import ImageFont
 
+import make_short
+
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_MOBLIN = REPO.parent / "moblin"
 DEFAULT_AUDIO = REPO / "assets/gource-music.webm"
 OUTPUTS = {
     "landscape": REPO / "videos/gource/gource.mp4",
     "portrait": REPO / "shorts/gource/gource-9x16.mp4",
+}
+THUMBNAILS = {
+    "landscape": REPO / "videos/gource/gource-thumbnail.jpg",
+    "portrait": REPO / "shorts/gource/gource-thumbnail-9x16.jpg",
 }
 BACKGROUND = (16, 16, 20)
 OTHER_COLOR = "6B7280"
@@ -42,6 +53,9 @@ COLORS = {
     "mp3": "A3E635",
     "css": "818CF8",
 }
+LOGO = Path("docs/logos/default/logo-default.png")  # In the Moblin repository.
+LOGO_H = 84  # Height of the logo left of "Moblin" in the panel.
+LOGO_GAP = 14  # Between the logo and "Moblin".
 FONT = "/System/Library/Fonts/SFNS.ttf"
 MONO_FONT = "/System/Library/Fonts/SFNSMono.ttf"
 
@@ -51,11 +65,14 @@ class Layout:
     tree_size: tuple[int, int]
     panel_size: tuple[int, int]
     stack: str
+    title_x: int  # Default center of the thumbnail's title.
+    title_y: int
+    title_size: int  # Default font size of the thumbnail's title.
 
 
 LAYOUTS = {
-    "landscape": Layout((1440, 1080), (480, 1080), "[1][0]hstack"),
-    "portrait": Layout((1080, 1280), (1080, 640), "[0][1]vstack"),
+    "landscape": Layout((1440, 1080), (480, 1080), "[1][0]hstack", 960, 540, 150),
+    "portrait": Layout((1080, 1280), (1080, 640), "[0][1]vstack", 540, 640, 150),
 }
 
 
@@ -183,9 +200,11 @@ def load_font(path, size, weight):
 
 
 class Panel:
-    def __init__(self, layout_name):
+    def __init__(self, layout_name, logo_path):
         self.layout_name = layout_name
         self.size = LAYOUTS[layout_name].panel_size
+        logo = Image.open(logo_path).convert("RGBA")
+        self.logo = logo.resize((round(logo.width * LOGO_H / logo.height), LOGO_H), Image.LANCZOS)
         self.title_font = load_font(FONT, 64, "Bold")
         self.date_font = load_font(MONO_FONT, 34, "Medium")
         self.label_font = load_font(FONT, 22, "Regular")
@@ -208,18 +227,23 @@ class Panel:
         )[:10]
         date = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
         if self.layout_name == "landscape":
-            self.draw_heading(draw, 48, 48, date)
+            self.draw_heading(image, draw, 48, 48, date)
             draw.line((48, 200, 432, 200), fill=(48, 48, 56), width=2)
             self.draw_stats(draw, 48, 224, 88, stats)
             self.draw_types(draw, 48, 432, 580, 42, types)
         else:
-            self.draw_heading(draw, 64, 40, date)
+            self.draw_heading(image, draw, 64, 40, date)
             self.draw_stats(draw, 64, 196, 104, stats)
             self.draw_types(draw, 560, 1016, 48, 54, types)
         return image
 
-    def draw_heading(self, draw, x, y, date):
-        draw.text((x, y), "Moblin", font=self.title_font, fill=(255, 255, 255))
+    def draw_heading(self, image, draw, x, y, date):
+        """The logo and "Moblin", with the logo's bottom on the text's baseline,
+        and the date below them."""
+        text_x = x + self.logo.width + LOGO_GAP
+        draw.text((text_x, y), "Moblin", font=self.title_font, fill=(255, 255, 255))
+        baseline = draw.textbbox((text_x, y), "M", font=self.title_font)[3]
+        image.paste(self.logo, (x, baseline - LOGO_H + 6), self.logo)
         draw.text((x, y + 86), date, font=self.date_font, fill=(200, 200, 210))
 
     def draw_stats(self, draw, x, y, step, stats):
@@ -304,7 +328,9 @@ def render_tree(log_path, layout, seconds_per_day, fps, output):
     gource.wait()
 
 
-def compose(tree_path, audio_path, layout_name, timeline, start, end, seconds_per_day, fps, duration, output):
+def compose(
+    tree_path, audio_path, layout_name, timeline, start, end, seconds_per_day, fps, duration, logo_path, output
+):
     layout = LAYOUTS[layout_name]
     width, height = layout.panel_size
     ffmpeg = subprocess.Popen(
@@ -352,7 +378,7 @@ def compose(tree_path, audio_path, layout_name, timeline, start, end, seconds_pe
         stdin=subprocess.PIPE,
     )
     assert ffmpeg.stdin is not None
-    panel = Panel(layout_name)
+    panel = Panel(layout_name, logo_path)
     for frame in range(round(duration * fps)):
         ts = min(start + frame / fps / seconds_per_day * 86400, end)
         timeline.advance(ts)
@@ -378,8 +404,50 @@ def render(layout_name, directory, log_path, files, commits, swift_changes, seco
         seconds_per_day,
         args.fps,
         args.duration,
+        args.moblin / LOGO,
         output,
     )
+
+
+def video_size(layout):
+    tree_w, tree_h = layout.tree_size
+    panel_w, panel_h = layout.panel_size
+    if "hstack" in layout.stack:
+        return tree_w + panel_w, tree_h
+    return tree_w, tree_h + panel_h
+
+
+def make_thumbnail(layout_name, args, directory):
+    """The given frame of the rendered video, with the title in the middle of the
+    video (landscape) or the tree (portrait)."""
+    layout = LAYOUTS[layout_name]
+    video = OUTPUTS[layout_name]
+    output = THUMBNAILS[layout_name]
+    width, height = video_size(layout)
+    x = layout.title_x
+    y = args.title_y if args.title_y is not None else layout.title_y
+    size = args.title_size or layout.title_size
+    ass = directory / f"title-{layout_name}.ass"
+    ass.write_text(f"""[Script Info]
+ScriptType: v4.00+
+PlayResX: {width}
+PlayResY: {height}
+WrapStyle: 2
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+Style: Title,{make_short.FONT} Heavy,{size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H80000000,1,0,0,0,100,100,0,0,1,9,5,5,0,0,0,1
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:10.00,Title,,0,0,0,,{{\\pos({x},{y})}}{make_short.title_text(args.title)}
+""")
+    frame = directory / f"frame-{layout_name}.png"
+    make_short.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vf",
+                    f"select=eq(n\\,{args.thumbnail})", "-frames:v", "1", str(frame)])
+    make_short.run(["ffmpeg", "-v", "error", "-y", "-i", str(frame), "-vf", f"ass='{ass}'",
+                    "-frames:v", "1", "-q:v", "2", str(output)])
+    print(f"Wrote {output}")
 
 
 def main():
@@ -405,15 +473,43 @@ def main():
         help="Seconds spent playing the history, the rest shows the final tree. Default: %(default)s.",
     )
     parser.add_argument("--fps", type=int, default=60, help="Default: %(default)s.")
+    parser.add_argument(
+        "--thumbnail",
+        type=int,
+        metavar="FRAME",
+        help="Instead of rendering, write thumbnails with the given frame of the rendered "
+        "videos (starting at 0, as shown by mpv). Needs --title.",
+    )
+    parser.add_argument(
+        "--title",
+        help="Thumbnail only: the big title. \\N breaks a line and *words* are green.",
+    )
+    parser.add_argument(
+        "--title-size", type=int, metavar="SIZE", help="Thumbnail only: font size of the title."
+    )
+    parser.add_argument(
+        "--title-y",
+        type=int,
+        metavar="Y",
+        help="Thumbnail only: vertical center of the title. Default: middle of the video "
+        "(landscape) or the tree (portrait).",
+    )
     args = parser.parse_args()
-    if args.duration is None:
-        args.duration = music_end(args.audio)
-        print(f"Duration: {args.duration:.2f} seconds")
-
+    if args.thumbnail is not None and not args.title:
+        parser.error("--thumbnail needs --title")
     if args.layout == "both":
         layout_names = ["landscape", "portrait"]
     else:
         layout_names = [args.layout]
+    if args.thumbnail is not None:
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            for layout_name in layout_names:
+                make_thumbnail(layout_name, args, Path(temporary_directory))
+        return
+    if args.duration is None:
+        args.duration = music_end(args.audio)
+        print(f"Duration: {args.duration:.2f} seconds")
+
     with tempfile.TemporaryDirectory() as temporary_directory:
         directory = Path(temporary_directory)
         log_path = directory / "gource.log"
