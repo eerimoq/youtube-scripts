@@ -59,6 +59,35 @@ LAYOUTS = {
 }
 
 
+def music_end(audio_path):
+    """Return when the music in audio_path ends, ignoring trailing silence."""
+    output = subprocess.run(
+        ["ffmpeg", "-i", str(audio_path), "-af", "silencedetect=n=-50dB:d=0.3", "-f", "null", "-"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stderr
+    duration = float(
+        subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(audio_path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+    silence_start = None
+    for line in output.splitlines():
+        if "silence_start:" in line:
+            silence_start = float(line.split("silence_start:")[1])
+        elif "silence_end:" in line:
+            silence_end = float(line.split("silence_end:")[1].split("|")[0])
+            if silence_end < duration - 0.1:
+                silence_start = None
+    if silence_start is None:
+        return duration
+    return silence_start
+
+
 def extension(path):
     name = path.rsplit("/", 1)[-1]
     if "." not in name.lstrip("."):
@@ -365,7 +394,9 @@ def main():
         "--layout", choices=["landscape", "portrait", "both"], default="both", help="Default: %(default)s."
     )
     parser.add_argument(
-        "--duration", type=float, default=42, help="Video length in seconds. Default: %(default)s."
+        "--duration",
+        type=float,
+        help="Video length in seconds. Default: when the music ends.",
     )
     parser.add_argument(
         "--history-duration",
@@ -375,6 +406,9 @@ def main():
     )
     parser.add_argument("--fps", type=int, default=60, help="Default: %(default)s.")
     args = parser.parse_args()
+    if args.duration is None:
+        args.duration = music_end(args.audio)
+        print(f"Duration: {args.duration:.2f} seconds")
 
     if args.layout == "both":
         layout_names = ["landscape", "portrait"]
