@@ -76,35 +76,6 @@ LAYOUTS = {
 }
 
 
-def music_end(audio_path):
-    """Return when the music in audio_path ends, ignoring trailing silence."""
-    output = subprocess.run(
-        ["ffmpeg", "-i", str(audio_path), "-af", "silencedetect=n=-50dB:d=0.3", "-f", "null", "-"],
-        capture_output=True,
-        text=True,
-        check=True,
-    ).stderr
-    duration = float(
-        subprocess.run(
-            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(audio_path)],
-            capture_output=True,
-            text=True,
-            check=True,
-        ).stdout
-    )
-    silence_start = None
-    for line in output.splitlines():
-        if "silence_start:" in line:
-            silence_start = float(line.split("silence_start:")[1])
-        elif "silence_end:" in line:
-            silence_end = float(line.split("silence_end:")[1].split("|")[0])
-            if silence_end < duration - 0.1:
-                silence_start = None
-    if silence_start is None:
-        return duration
-    return silence_start
-
-
 def extension(path):
     name = path.rsplit("/", 1)[-1]
     if "." not in name.lstrip("."):
@@ -207,11 +178,11 @@ class Panel:
         self.logo = logo.resize((round(logo.width * LOGO_H / logo.height), LOGO_H), Image.LANCZOS)
         self.title_font = load_font(FONT, 64, "Bold")
         self.date_font = load_font(MONO_FONT, 34, "Medium")
-        self.label_font = load_font(FONT, 22, "Regular")
+        self.label_font = load_font(FONT, 27, "Regular")
         self.value_font = load_font(MONO_FONT, 38, "Semibold")
-        self.header_font = load_font(FONT, 20, "Semibold")
-        self.extension_font = load_font(FONT, 24, "Medium")
-        self.count_font = load_font(MONO_FONT, 22, "Regular")
+        self.header_font = load_font(FONT, 24, "Semibold")
+        self.extension_font = load_font(FONT, 28, "Medium")
+        self.count_font = load_font(MONO_FONT, 27, "Regular")
 
     def render(self, ts, timeline):
         image = Image.new("RGB", self.size, BACKGROUND)
@@ -229,8 +200,8 @@ class Panel:
         if self.layout_name == "landscape":
             self.draw_heading(image, draw, 48, 48, date)
             draw.line((48, 200, 432, 200), fill=(48, 48, 56), width=2)
-            self.draw_stats(draw, 48, 224, 88, stats)
-            self.draw_types(draw, 48, 432, 580, 42, types)
+            self.draw_stats(draw, 48, 222, 92, stats)
+            self.draw_types(draw, 48, 432, 592, 42, types)
         else:
             self.draw_heading(image, draw, 64, 40, date)
             self.draw_stats(draw, 64, 196, 104, stats)
@@ -249,23 +220,23 @@ class Panel:
     def draw_stats(self, draw, x, y, step, stats):
         for i, (label, value) in enumerate(stats):
             draw.text((x, y + i * step), label, font=self.label_font, fill=(150, 154, 166))
-            draw.text((x, y + i * step + 28), f"{value:,}", font=self.value_font, fill=(255, 255, 255))
+            draw.text((x, y + i * step + 33), f"{value:,}", font=self.value_font, fill=(255, 255, 255))
 
     def draw_types(self, draw, left, right, y, step, types):
         draw.text((left, y), "FILES BY TYPE", font=self.header_font, fill=(150, 154, 166))
         if not types:
             return
         top = types[0][0]
-        bar_left = left + 96
+        bar_left = left + 104
         bar_max = right - bar_left - 80
         for i, (count, ext) in enumerate(types):
-            row = y + 44 + i * step
+            row = y + 48 + i * step
             draw.text((left, row), ext, font=self.extension_font, fill=(230, 230, 236))
             width = max(4, round(bar_max * count / top))
             draw.rounded_rectangle(
-                (bar_left, row + 6, bar_left + width, row + 26), radius=4, fill=rgb(color_of(ext))
+                (bar_left, row + 8, bar_left + width, row + 30), radius=4, fill=rgb(color_of(ext))
             )
-            draw.text((right, row + 2), f"{count:,}", font=self.count_font, fill=(200, 200, 210), anchor="ra")
+            draw.text((right, row + 1), f"{count:,}", font=self.count_font, fill=(200, 200, 210), anchor="ra")
 
 
 def render_tree(log_path, layout, seconds_per_day, fps, output):
@@ -328,10 +299,22 @@ def render_tree(log_path, layout, seconds_per_day, fps, output):
     gource.wait()
 
 
-def compose(
-    tree_path, audio_path, layout_name, timeline, start, end, seconds_per_day, fps, duration, logo_path, output
-):
+def video_duration(path):
+    return float(
+        subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)],
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout
+    )
+
+
+def compose(tree_path, audio_path, layout_name, timeline, start, end, seconds_per_day, fps, logo_path, output):
+    """The tree next to the panel, as long as gource's video. The music is cut
+    or padded with silence to the same length."""
     layout = LAYOUTS[layout_name]
+    duration = video_duration(tree_path)
     width, height = layout.panel_size
     ffmpeg = subprocess.Popen(
         [
@@ -354,11 +337,11 @@ def compose(
             "-i",
             str(audio_path),
             "-filter_complex",
-            f"{layout.stack},format=yuv420p[video]",
+            f"{layout.stack},format=yuv420p[video];[2:a]apad[audio]",
             "-map",
             "[video]",
             "-map",
-            "2:a",
+            "[audio]",
             "-t",
             str(duration),
             "-vcodec",
@@ -403,7 +386,6 @@ def render(layout_name, directory, log_path, files, commits, swift_changes, seco
         files[-1][0],
         seconds_per_day,
         args.fps,
-        args.duration,
         args.moblin / LOGO,
         output,
     )
@@ -462,15 +444,11 @@ def main():
         "--layout", choices=["landscape", "portrait", "both"], default="both", help="Default: %(default)s."
     )
     parser.add_argument(
-        "--duration",
-        type=float,
-        help="Video length in seconds. Default: when the music ends.",
-    )
-    parser.add_argument(
         "--history-duration",
         type=float,
-        default=37,
-        help="Seconds spent playing the history, the rest shows the final tree. Default: %(default)s.",
+        default=31,
+        help="Seconds spent playing the history. gource then lets the final tree settle for about "
+        "12 seconds. Default: %(default)s.",
     )
     parser.add_argument("--fps", type=int, default=60, help="Default: %(default)s.")
     parser.add_argument(
@@ -506,10 +484,6 @@ def main():
             for layout_name in layout_names:
                 make_thumbnail(layout_name, args, Path(temporary_directory))
         return
-    if args.duration is None:
-        args.duration = music_end(args.audio)
-        print(f"Duration: {args.duration:.2f} seconds")
-
     with tempfile.TemporaryDirectory() as temporary_directory:
         directory = Path(temporary_directory)
         log_path = directory / "gource.log"
