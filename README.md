@@ -19,3 +19,15 @@ shorts/      Generated Shorts.
 videos/      Generated videos.
 scripts/     This repository.
 ```
+
+## Requirements
+
+- macOS. `make_gource.py` uses the system fonts in `/System/Library/Fonts`,
+  and the other scripts use the Avenir Next font.
+- `ffmpeg`, `gource` and `whisper-cli` (whisper.cpp) in the path.
+- The [Moblin](https://github.com/eerimoq/moblin) repository cloned as
+  `moblin` next to the media folder (`../moblin` seen from the media folder),
+  for the logos and the history. `--logos` and `--moblin` select another
+  location.
+- The whisper.cpp model `ggml-small.en.bin` in `~/.cache/whisper.cpp/`. It is
+  downloaded automatically if missing. `--model` selects another model.
